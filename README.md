@@ -95,6 +95,8 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --bin vodka
 ---
 
 ## Известные особенности и ограничения
+- **Только для старых карт без Mesh Shaders и RT (AMD GCN5 / Vega 56 / Vega 64 / Polaris).** На RX 6000/7000 и RTX этот профиль ставить не нужно — он принудительно включает режимы `NoMesh` / `Wave64` / `no_rt`.
+- **Пути в `scripts/*.sh`:** в примерах скриптов (`play-vodka.sh`, `gta6-clear-caches.sh`, `parse-card-times.py`) прописаны пути референсной установки (`/mnt/data/Vodka-Legacy` и `proton-cachyos`) — перед запуском на другом ПК поправь пути к своей папке игры и Proton (либо используй только `vodka.exe`, `shader-replace/` и `profiles/gcn5-wave64-8g.env` со своим лаунчером).
 - **Ray Tracing отключён (`no_rt=true`)** — используется экранное/кэшированное освещение (`Ambient Resolve` + `Vega Wave64 GI`).
 - **8 ГБ VRAM:** рекомендуется профиль `Series S`, `texture_detail = 2 levels down`, `FSR Quality`.
 - В `data/7952987A/settings.ini` поля `lod_scale` и `grass_lod` должны быть числами (`0.25..4`) или `default` (значение `low` игнорируется с `WARN`).
