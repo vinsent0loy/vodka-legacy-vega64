@@ -9,6 +9,22 @@
 
 ---
 
+## Установка одной командой (вставил в консоль — и готово)
+
+Скрипт сам сделает бэкап старого `vodka.exe` в `backups/` (сейвы `data/` и моды `mods/` **не трогает**), скачает актуальную портативную сборку (`x86-64`, подходит для AMD и Intel) и разложит файлы по местам.
+
+**Linux (открой терминал в папке Vodka-Legacy):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/install.sh | bash
+```
+
+**Windows (открой PowerShell в папке Vodka-Legacy):**
+```powershell
+irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/install.ps1 | iex
+```
+
+---
+
 ## Что и для чего качать ([Releases `v0.9.2-a-vega64-r2`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r2))
 
 | Файл | Для кого и зачем нужен | Для каких видеокарт |
