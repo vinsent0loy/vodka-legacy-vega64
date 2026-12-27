@@ -9,6 +9,17 @@
 
 ---
 
+## Что и для чего качать ([Releases `v0.9.2-a-vega64-r2`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r2))
+
+| Файл | Для кого и зачем нужен | Для каких видеокарт |
+|---|---|---|
+| **[`vodka-092a-vega64-r2-portable-2026-12-27.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r2/vodka-092a-vega64-r2-portable-2026-12-27.zip)** (`~16 МБ`) | **Основной архив для игроков (готовая сборка).** Внутри портативный `vodka.exe` (работает на любом `x86-64` CPU AMD/Intel, без привязки к `znver3`), профиль `profiles/gcn5-wave64-8g.env`, скрипты и патч. Просто распаковать в папку Vodka. | **AMD RX Vega 56 / 64**, **RX 570 / 580 / 590 8 ГБ**, **RX 5700 XT**, **GTX 1060 / 1080 Ti / 16xx** и другие 8+ ГБ GPU без аппаратных RT / Mesh Shaders (совместим с Wave64 и Wave32). |
+| **[`vodka-092a-vega64-r2-source-2026-12-27.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r2/vodka-092a-vega64-r2-source-2026-12-27.zip)** (`~33 МБ`) | **Полные исходники для самостоятельной сборки.** Дерево `Vodka Legacy v0.9.2-a` со всеми патчами (Волны 1–4 + фикс компенсации дальних теней) — если хотите собрать `vodka.exe` с флагами под свой процессор (например, `-C target-cpu=znver3`). | Любые, поддерживаемые Vodka Legacy. |
+| **[`vodka-092a-vega64.patch`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/vodka-092a-vega64.patch)** | **Чистый бинарный git-патч** поверх официального `Vodka Legacy v0.9.2-a` (`fd6a184`) — для мейнтейнеров и переноса правок в свой форк. | — |
+| **[`profiles/gcn5-wave64-8g.env`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/profiles/gcn5-wave64-8g.env)** | **Готовый профиль окружения для Linux** (оптимальные флаги `LARP_*`, фикс стартового дедлока Wine `DISABLE_LSFGVK=1` + `LARP_PIPELINE_WORKERS=4`). | AMD GCN5 / Polaris / 8 ГБ VRAM на Linux (Mesa RADV + vkd3d-proton). |
+
+---
+
 ## Системные требования
 
 ### Железо
@@ -47,18 +58,18 @@
     - `LARP_PIECES_READ_APART=1` (`crates/larp-gpu/src/pieces/apart.rs`, Vlarperz3n): place-striped таблица чтений убирает конкуренцию на глобальном мьютексе `pieces` (`=0` отключает).
     - `LARP_PC_TILES_AHEAD=1` (`crates/larp-gpu/src/heaps.rs`): фоновый поток `"larp-shared-heaps"` заранее досоздаёт `Kind::Shared` PC-тайлы при остатке `<32 MiB`, убирая синхронные `CreateHeap()` фризы на 8 ГБ VRAM (`=0` отключает).
     - `LARP_KEPT_AGAIN=1` (`crates/larp-gpu/src/mips/kept_again.rs`, Vlarperz3n): SLRU/2Q-защита повторно запрошенных мипов для карт `<10 GiB` (`=0` отключает).
-    - `LARP_BY_HAND=1` (opt-in, `shaders/by-hand/` + `pipeline/by_hand.rs`): 10 ручных compute-шейдеров Coroq, перемапленных `space4 → space2` и пересобранных через DXC `cs_6_6` (`10/10` проходят `dxil-spirv`, строго без `34fb51b8a0312e82` и с защитой `!ambient`; суб-флаги `LARP_BY_HAND_SUN=0`, `LARP_BY_HAND_SORTS=0`).
+    - `LARP_BY_HAND` (opt-in, по умолчанию `=0` на Wave64/NoMesh; `shaders/by-hand/` + `pipeline/by_hand.rs`): 10 ручных compute-шейдеров Coroq, перемапленных `space4 → space2` и пересобранных через DXC `cs_6_6` (`10/10` проходят `dxil-spirv`, строго без `34fb51b8a0312e82` и с защитой `!ambient`; включать `=1` имеет смысл на Wave32/RDNA/NVIDIA, на Wave64 может давать рябь на дальнем плане).
     - `LARP_MESH_PREP_BATCH=1` + `pow2` fast-path (`mesh_emu.rs`): батчинг indirect prep-диспатчей (`100%` попаданий, `mesh emulation prepare ~0.56–0.60 ms/frame`).
     - `poolfull.rs` + `cull_area.rs` (Vlarperz3n): безопасный возврат вместо `int3`-ловушки element pool и расчёт дальних углов зоны куллинга в `f64`.
     - `barriers.rs`: убрана двойная аллокация `Vec` в `record_textures` на compute-очереди.
   - **База `r1` (Vega 64 / GCN5 стек):**
     - Порты `Vlarperz3n`: `title_jobs`, `presentfast`, `joinwake`, `LARP_AMBIENT_THROTTLE`.
     - Авто-локализация оверлея и меню `F10` (`RU`/`EN`, встроенные шрифты `NotoSans`).
-    - `mesh_emu`: `RING=128`, `immediate_scope_allowed`, `LARP_MESH_PRUNE_OUTPUTS=2` (`mesh_depth_packed_shader` — `-62%` трафика HBM2 на проходах глубины/CSM), `csm_snapshot` с CBV-компенсацией.
+    - `mesh_emu`: `RING=128`, `immediate_scope_allowed`, `LARP_MESH_PRUNE_OUTPUTS=2` (`mesh_depth_packed_shader` — `-62%` трафика HBM2 на проходах глубины/CSM), `csm_snapshot` с CBV/promoted-SRV компенсацией `gCascadeShadows` (`e76f6d4` — перехват в `promoted_srv_gpu_with` для дальнего каскада 3).
     - `ambient.rs`: исправление компиляции `WORLD_BOUND + BOUND_SKY`, bounds-clamping и NaN/Inf-защита.
     - Порты фиксов из `larpcity`: `89f406c` (`descriptor.rs`) и `1b3be7d` (`regions.rs`).
 - **`shader-replace/`:** 105 актуальных Wave64 / `no_rt` DXIL-подмен (`refused=0`, прозрачность воды `1.0×`).
-- **`profiles/gcn5-wave64-8g.env`:** выверенный профиль окружения под Vega 64 / 8 GiB, включая **`DISABLE_LSFGVK=1` + `LARP_PIPELINE_WORKERS=4`** (устраняет стартовый дедлок кучи Wine `ntdll/heap.c` на холодном кеше) и `LARP_BY_HAND=1`.
+- **`profiles/gcn5-wave64-8g.env`:** выверенный профиль окружения под Vega 64 / 8 GiB, включая **`DISABLE_LSFGVK=1` + `LARP_PIPELINE_WORKERS=4`** (устраняет стартовый дедлок кучи Wine `ntdll/heap.c` на холодном кеше) и `LARP_BY_HAND=0`.
 - **`scripts/`:**
   - `play-vodka.sh` — основной скрипт запуска, бенчмарка и прогрева (`prepare --pipelines`).
   - `parse-card-times.py` — парсер `LARP_CARD_TIMES=1` (топ GPU-проходов в мс/% кадра + проверка здоровья лога).
