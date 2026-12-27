@@ -3019,10 +3019,10 @@ index 6d48614..384d20a 100644
      let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
 diff --git a/crates/larp-gpu/src/heapfeed/lasting.rs b/crates/larp-gpu/src/heapfeed/lasting.rs
 new file mode 100644
-index 0000000..4e442c4
+index 0000000..f394ac8
 --- /dev/null
 +++ b/crates/larp-gpu/src/heapfeed/lasting.rs
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,333 @@
 +// Adapted from Coroq 1.5.1 `crates/coroq-gpu/src/memory/fed_heap/lasting.rs` (GPL-3.0-or-later).
 +//! Tracks the title's large whole-range WriteBack announcements (8..64 MiB) in the fed heap
 +//! and uploads only the 4 KiB pages that actually changed since the last upload (plus any
@@ -3037,7 +3037,7 @@ index 0000000..4e442c4
 +use std::time::Instant;
 +
 +use super::Event;
-+use crate::safecopy::copy_known;
++use crate::safecopy::{compare_known, copy_known};
 +use doubts::{Apart, Doubts, WORD};
 +
 +const SWITCH: &str = "LARP_LASTING_CHANGED_PAGES";
@@ -3223,6 +3223,16 @@ index 0000000..4e442c4
 +        self.pieces.clear();
 +        let (start, pages) = (self.range.0, self.pages());
 +        let (mut raised, mut doubted) = (0u64, 0u64);
++        let direct_avx2 = {
++            #[cfg(target_arch = "x86_64")]
++            {
++                std::is_x86_feature_detected!("avx2")
++            }
++            #[cfg(not(target_arch = "x86_64"))]
++            {
++                false
++            }
++        };
 +        for first in (0..pages).step_by(AT_ONCE) {
 +            if first % WORD == 0 {
 +                raised = doubts.settled(first / WORD);
@@ -3231,18 +3241,36 @@ index 0000000..4e442c4
 +            let all = u64::MAX >> (WORD - AT_ONCE);
 +            let mut unsure = if whole { all } else { (raised >> (first % WORD)) & all };
 +            let (from, to) = (self.page(first), self.page(first + AT_ONCE));
-+            if unsure != all && !copy_known(from as *const u8, self.read.as_mut_ptr(), to - from) {
-+                unsure = all;
-+            }
-+            for page in first..(first + AT_ONCE).min(pages) {
-+                let (at, end) = (self.page(page), self.page(page + 1));
-+                let sure = (unsure >> (page - first)) & 1 == 0;
-+                if sure && alike(&self.read[at - from..end - from], &self.held[at - start..end - start]) {
-+                    continue;
++            if direct_avx2 {
++                for page in first..(first + AT_ONCE).min(pages) {
++                    let (at, end) = (self.page(page), self.page(page + 1));
++                    let sure = (unsure >> (page - first)) & 1 == 0;
++                    if sure {
++                        // SAFETY: `at - start..end - start` lies within `self.held`.
++                        let held_ptr = unsafe { self.held.as_ptr().add(at - start) };
++                        if compare_known(at as *const u8, held_ptr, end - at) == Some(true) {
++                            continue;
++                        }
++                    }
++                    match self.pieces.last_mut() {
++                        Some(last) if last.1 == at => last.1 = end,
++                        _ => self.pieces.push((at, end)),
++                    }
 +                }
-+                match self.pieces.last_mut() {
-+                    Some(last) if last.1 == at => last.1 = end,
-+                    _ => self.pieces.push((at, end)),
++            } else {
++                if unsure != all && !copy_known(from as *const u8, self.read.as_mut_ptr(), to - from) {
++                    unsure = all;
++                }
++                for page in first..(first + AT_ONCE).min(pages) {
++                    let (at, end) = (self.page(page), self.page(page + 1));
++                    let sure = (unsure >> (page - first)) & 1 == 0;
++                    if sure && alike(&self.read[at - from..end - from], &self.held[at - start..end - start]) {
++                        continue;
++                    }
++                    match self.pieces.last_mut() {
++                        Some(last) if last.1 == at => last.1 = end,
++                        _ => self.pieces.push((at, end)),
++                    }
 +                }
 +            }
 +        }
@@ -4173,7 +4201,7 @@ index d5f4124..38d4d1b 100644
  
  /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
-index 8879b8a..4a3dfb8 100644
+index 8879b8a..d98779e 100644
 --- a/crates/larp-gpu/src/mesh_emu.rs
 +++ b/crates/larp-gpu/src/mesh_emu.rs
 @@ -38,6 +38,8 @@ static STAT_GLOBAL_BARRIERS: AtomicU64 = AtomicU64::new(0);
@@ -4194,7 +4222,15 @@ index 8879b8a..4a3dfb8 100644
      let extra_root = STAT_EXTRA_ROOT_ELIDED.swap(0, Ordering::Relaxed);
      let arena_ovf = STAT_ARENA_OVERFLOW.swap(0, Ordering::Relaxed);
      let slot_reuse = STAT_SLOT_REUSE_FLUSH.swap(0,Ordering::Relaxed);
-@@ -142,7 +146,7 @@ pub(crate) fn report(frames: f64) {
+@@ -129,6 +133,7 @@ pub(crate) fn report(frames: f64) {
+         return;
+     }
+     let active = (NEXT_EMU_ID.load(Ordering::Relaxed) as usize).min(MAX_EMU_PIPELINES);
++    decay_hwm_table(active);
+     let mut hwm_seen = 0u32;
+     let mut hwm_wide = 0u32;
+     let mut hwm_max = 0u32;
+@@ -142,7 +147,7 @@ pub(crate) fn report(frames: f64) {
      }
      let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
      tracing::info!(
@@ -4203,7 +4239,7 @@ index 8879b8a..4a3dfb8 100644
          (db + di) as f64 / frames,
          db as f64 / frames,
          di as f64 / frames,
-@@ -169,6 +173,8 @@ pub(crate) fn report(frames: f64) {
+@@ -169,6 +174,8 @@ pub(crate) fn report(frames: f64) {
          imm_scoped as f64 / frames,
          imm_global as f64 / frames,
          prep_root as f64 / frames,
@@ -4212,7 +4248,7 @@ index 8879b8a..4a3dfb8 100644
          extra_root as f64 / frames,
          shared_split as f64 / frames,
      );
-@@ -188,8 +194,9 @@ use windows::core::s;
+@@ -188,8 +195,9 @@ use windows::core::s;
  
  use crate::host::{Host, host};
  
@@ -4224,7 +4260,7 @@ index 8879b8a..4a3dfb8 100644
  
  /// Maximum number of mesh groups tracked in `slot_map` per indirect batch.
  pub(crate) const MAX_GROUP_CAP: u32 = 4096;
-@@ -275,6 +282,71 @@ pub(crate) fn prep_feedback_floor(id:u32)->u32 {
+@@ -275,6 +283,71 @@ pub(crate) fn prep_feedback_floor(id:u32)->u32 {
  
  pub(crate) const PREP_FAST_DWORDS:u32=6;
  
@@ -4296,7 +4332,43 @@ index 8879b8a..4a3dfb8 100644
  // Completed samples repeat most of the same maxima. A relaxed load
  // avoids a needless cache-line-writing RMW; the atomic max still guards
  // a race in the uncommon growing case.
-@@ -397,6 +469,7 @@ pub(crate) struct Buffers {
+@@ -284,6 +357,35 @@ fn merge_hwm_sample(entry:&AtomicU32,value:u32)->bool {
+         && entry.fetch_max(value,Ordering::Relaxed)<value
+ }
+ 
++/// Gently decays inflated lifetime HWM peaks (> 512 groups) by 12.5% every ~30s
++/// (6 report intervals) so transient spikes from earlier areas do not permanently
++/// bloat arena reservations and cause hundreds of `arena_full` flushes per frame.
++/// GPU readback immediately restores any genuinely active peak.
++/// Controlled by `LARP_MESH_HWM_DECAY` (`0` disables; enabled by default).
++fn decay_hwm_table(active: usize) {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let enabled = *ENABLED.get_or_init(|| {
++        !std::env::var("LARP_MESH_HWM_DECAY").ok().is_some_and(|v| {
++            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
++        })
++    });
++    if !enabled {
++        return;
++    }
++    static TICKS: AtomicU32 = AtomicU32::new(0);
++    if TICKS.fetch_add(1, Ordering::Relaxed) % 6 != 5 {
++        return;
++    }
++    const FLOOR: u32 = 512;
++    for slot in &PIPELINE_HWM[..active] {
++        let v = slot.load(Ordering::Relaxed);
++        if v > FLOOR {
++            let next = (v - (v >> 3)).max(FLOOR);
++            let _ = slot.compare_exchange(v, next, Ordering::Relaxed, Ordering::Relaxed);
++        }
++    }
++}
++
+ fn observed_peak_gap(id:u32,adaptive:bool,hwm:u32,cap:u32)->u32 {
+     if adaptive&&id>0&&id<HWM_UNTRACKED&&(1..=65535).contains(&hwm) {
+         hwm.saturating_sub(cap)
+@@ -397,6 +499,7 @@ pub(crate) struct Buffers {
      pub(crate) prep_pso: ID3D12PipelineState,
      pub(crate) prep_fast_root: ID3D12RootSignature,
      pub(crate) prep_fast_pso: ID3D12PipelineState,
@@ -4304,7 +4376,7 @@ index 8879b8a..4a3dfb8 100644
      prep_compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
      compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
      pub(crate) ordered_index: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
-@@ -564,10 +637,11 @@ pub(crate) fn adaptive_indirect_budget(
+@@ -564,10 +667,11 @@ pub(crate) fn adaptive_indirect_budget(
          // still giving generous initial headroom before the first GPU readback.
          (2 << 20).min(max_output_bytes)
      } else {
@@ -4319,7 +4391,7 @@ index 8879b8a..4a3dfb8 100644
          let raw = u64::from(headroom).saturating_mul(gb);
          raw.next_multiple_of(64 << 10).clamp((128 << 10).min(max_output_bytes), max_output_bytes)
      };
-@@ -1128,13 +1202,12 @@ fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw
+@@ -1128,13 +1232,12 @@ fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw
      STAT_GLOBAL_BARRIERS.fetch_add(1, Ordering::Relaxed);
  }
  
@@ -4339,7 +4411,7 @@ index 8879b8a..4a3dfb8 100644
  }
  
  #[test]
-@@ -1144,7 +1217,7 @@ fn immediate_scope_keeps_first_and_unknown_dependency_barriers() {
+@@ -1144,7 +1247,7 @@ fn immediate_scope_keeps_first_and_unknown_dependency_barriers() {
              for split in [false, true] {
                  for read_only in [false, true] {
                      assert_eq!(immediate_scope_allowed(enabled, first, split, read_only),
@@ -4348,7 +4420,7 @@ index 8879b8a..4a3dfb8 100644
                  }
              }
          }
-@@ -1213,6 +1286,32 @@ fn root_delta_enabled_for(value: Option<&str>) -> bool {
+@@ -1213,6 +1316,32 @@ fn root_delta_enabled_for(value: Option<&str>) -> bool {
      value == Some("1")
  }
  
@@ -4381,7 +4453,7 @@ index 8879b8a..4a3dfb8 100644
  pub(crate) fn batch_limit() -> usize {
      static LIMIT: OnceLock<usize> = OnceLock::new();
      *LIMIT.get_or_init(|| batch_limit_for(std::env::var("LARP_MESH_EMU_BATCH_LIMIT").ok().as_deref()))
-@@ -1383,22 +1482,22 @@ pub(crate) fn skip_draw() -> bool {
+@@ -1383,22 +1512,22 @@ pub(crate) fn skip_draw() -> bool {
      *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_SKIP_DRAW").is_some_and(|v| v == "1"))
  }
  
@@ -4411,7 +4483,7 @@ index 8879b8a..4a3dfb8 100644
          debug_assert_eq!(output & bit, 0);
          output |= bit;
          if is_indirect { indirect |= bit; }
-@@ -1415,14 +1514,14 @@ fn mesh_batch_masks(items: impl Iterator<Item = (usize, bool, bool, bool)>, lega
+@@ -1415,14 +1544,14 @@ fn mesh_batch_masks(items: impl Iterator<Item = (usize, bool, bool, bool)>, lega
  fn mesh_batch_masks_match_previous_selection() {
      for legacy in [false, true] {
          for flags in 0..256u32 {
@@ -4428,7 +4500,7 @@ index 8879b8a..4a3dfb8 100644
                  let is_ordered = fits && candidate;
                  let is_compact = is_ordered || legacy_all;
                  assert_ne!(out & bit, 0);
-@@ -1437,7 +1536,7 @@ fn mesh_batch_masks_match_previous_selection() {
+@@ -1437,7 +1566,7 @@ fn mesh_batch_masks_match_previous_selection() {
  
  // PREP_FAST updates the adaptive HWM, PREP_COMPACT does not. The
  // latter owns only its indirect command and compact-index destinations.
@@ -4437,7 +4509,7 @@ index 8879b8a..4a3dfb8 100644
      indirect_source & !compact != 0
  }
  
-@@ -1447,7 +1546,7 @@ fn hwm_only_for_actual_fast_indirect_preparations() {
+@@ -1447,7 +1576,7 @@ fn hwm_only_for_actual_fast_indirect_preparations() {
      assert!(!batch_writes_hwm(0b10,0b10)); // all indirect draws compact
      assert!(batch_writes_hwm(0b10,0)); // ordinary indirect
      assert!(batch_writes_hwm(0b110,0b10)); // mixed
@@ -4446,7 +4518,7 @@ index 8879b8a..4a3dfb8 100644
  }
  
  /// Flushes a batch of up to `RING` deferred emulated mesh draws in batched GPU phases:
-@@ -1494,9 +1593,9 @@ pub(crate) fn flush_batch(
+@@ -1494,9 +1623,9 @@ pub(crate) fn flush_batch(
      let writes_hwm = batch_writes_hwm(indirect_source, compact);
      let use_compact = compact != 0;
      let has_compact_prep = compact & indirect != 0;
@@ -4459,7 +4531,7 @@ index 8879b8a..4a3dfb8 100644
      let arena_index = items[0].arena_index;
      let arena = bufs.arena(arena_index);
      let needs_any_prep = indirect != 0;
-@@ -1579,19 +1678,14 @@ pub(crate) fn flush_batch(
+@@ -1579,19 +1708,14 @@ pub(crate) fn flush_batch(
          }
  
          if writes_hwm {
@@ -4487,7 +4559,7 @@ index 8879b8a..4a3dfb8 100644
          }
  
          if needs_any_prep && pre_cs_buf.len() < RING * 2 {
-@@ -1625,31 +1719,14 @@ pub(crate) fn flush_batch(
+@@ -1625,31 +1749,14 @@ pub(crate) fn flush_batch(
          // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
          batch_args_barrier(l, items);
  
@@ -4527,7 +4599,7 @@ index 8879b8a..4a3dfb8 100644
  
          if pre_cs_buf.len() < RING * 2 {
              pre_cs_buf.push(
-@@ -2252,6 +2329,46 @@ void main() {
+@@ -2252,6 +2359,46 @@ void main() {
  }
  "#;
  
@@ -4574,7 +4646,7 @@ index 8879b8a..4a3dfb8 100644
  /// Phase-1 setup shader for compacted batched mesh draws (handles both indirect
  /// and direct draws in a single PSO bind).
  const PREP_COMPACT_SOURCE: &str = r#"
-@@ -2313,8 +2430,15 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+@@ -2313,8 +2460,15 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
      uint tri = gtid.x;
      uint active = 0u;
      if (tri < total_prims) {
@@ -4592,7 +4664,7 @@ index 8879b8a..4a3dfb8 100644
          int packed = asint(mesh_out.Load(g * group_bytes + p * 4u));
          active = (packed >= 0) ? 1u : 0u;
      }
-@@ -2384,8 +2508,15 @@ void main(uint3 gtid : SV_DispatchThreadID) {
+@@ -2384,8 +2538,15 @@ void main(uint3 gtid : SV_DispatchThreadID) {
          }
      }
      if (tri >= total_prims || tri >= limit / 3u) return;
@@ -4610,7 +4682,7 @@ index 8879b8a..4a3dfb8 100644
      uint packed = mesh_out.Load(g * group_bytes + p * 4u);
      uint3 idx = uint3(packed, packed >> 10u, packed >> 20u) & 511u;
      uint3 result = uint3(0u, 0u, 0u);
-@@ -2555,7 +2686,7 @@ fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
+@@ -2555,7 +2716,7 @@ fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
      // The native replay/ring policy supports at least eight slots. A
      // smaller accepted override must not yield an empty candidate list.
      let preferred = preferred.clamp(8, RING);
@@ -4619,7 +4691,7 @@ index 8879b8a..4a3dfb8 100644
  }
  
  #[cfg(test)]
-@@ -2813,6 +2944,12 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2813,6 +2974,12 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
  
      let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
      let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
@@ -4632,7 +4704,7 @@ index 8879b8a..4a3dfb8 100644
      let (prep_compact, compact) = if compact_enabled() {
          let prep = create_prep_compact_pipeline(&h.device);
          let compact = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4);
-@@ -2858,6 +2995,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2858,6 +3025,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
          max_group_cap = MAX_GROUP_CAP,
          batch = batch_enabled(),
          batch_limit = batch_limit(),
@@ -4640,7 +4712,7 @@ index 8879b8a..4a3dfb8 100644
          compact = compact_enabled(),
          root_delta = root_delta_enabled(),
          fast,
-@@ -2869,6 +3007,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2869,6 +3037,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
      let first_bind=crate::pipeline::host::FirstBindSet::new(
          windows::core::Interface::as_raw(&prep_pso) as usize,
          std::iter::once(windows::core::Interface::as_raw(&prep_fast_pso) as usize)
@@ -4648,7 +4720,7 @@ index 8879b8a..4a3dfb8 100644
              .chain([prep_compact.as_ref(),compact.as_ref(),ordered_index.as_ref()].into_iter().flatten()
                  .map(|(_,p)|windows::core::Interface::as_raw(p) as usize)),
      );
-@@ -2889,6 +3028,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2889,6 +3058,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
          prep_pso,
          prep_fast_root,
          prep_fast_pso,
@@ -4656,7 +4728,7 @@ index 8879b8a..4a3dfb8 100644
          prep_compact,
          compact,
          ordered_index,
-@@ -3047,6 +3187,281 @@ fn create_prep_fast_pipeline(
+@@ -3047,6 +3217,281 @@ fn create_prep_fast_pipeline(
      Some((root, pso))
  }
  
@@ -6726,6 +6798,160 @@ index 55b7358..e0f79fe 100644
  }
  
  /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
+diff --git a/crates/larp-gpu/src/safecopy.rs b/crates/larp-gpu/src/safecopy.rs
+index 8fdebd9..1a6d34d 100644
+--- a/crates/larp-gpu/src/safecopy.rs
++++ b/crates/larp-gpu/src/safecopy.rs
+@@ -259,6 +259,77 @@ std::arch::global_asm!(
+     "mov eax, 1",
+     "ret",
+     ".seh_endproc",
++    ".p2align 4",
++    ".globl larp_compare_in_place_avx2",
++    ".def larp_compare_in_place_avx2; .scl 2; .type 32; .endef",
++    ".seh_proc larp_compare_in_place_avx2",
++    "larp_compare_in_place_avx2:",
++    ".seh_endprologue",
++    ".globl larp_compare_in_place_avx2_at",
++    "larp_compare_in_place_avx2_at:",
++    // Windows x64 volatile registers only (rcx=held, rdx=src, r8=len; ymm0..ymm3).
++    // Returns 0 = equal, 1 = different, 2 = fault (via VEH).
++    "cmp r8, 128",
++    "jb 3f",
++    "2:",
++    "vmovdqu ymm0, [rdx]",
++    "vpxor ymm0, ymm0, [rcx]",
++    "vmovdqu ymm1, [rdx + 32]",
++    "vpxor ymm1, ymm1, [rcx + 32]",
++    "vmovdqu ymm2, [rdx + 64]",
++    "vpxor ymm2, ymm2, [rcx + 64]",
++    "vmovdqu ymm3, [rdx + 96]",
++    "vpxor ymm3, ymm3, [rcx + 96]",
++    "vpor ymm0, ymm0, ymm1",
++    "vpor ymm2, ymm2, ymm3",
++    "vpor ymm0, ymm0, ymm2",
++    "vptest ymm0, ymm0",
++    "jnz 8f",
++    "add rdx, 128",
++    "add rcx, 128",
++    "sub r8, 128",
++    "cmp r8, 128",
++    "jae 2b",
++    "3:",
++    "cmp r8, 32",
++    "jb 4f",
++    "5:",
++    "vmovdqu ymm0, [rdx]",
++    "vpxor ymm0, ymm0, [rcx]",
++    "vptest ymm0, ymm0",
++    "jnz 8f",
++    "add rdx, 32",
++    "add rcx, 32",
++    "sub r8, 32",
++    "cmp r8, 32",
++    "jae 5b",
++    "4:",
++    "test r8, r8",
++    "jz 6f",
++    "7:",
++    "mov al, [rdx]",
++    "cmp al, [rcx]",
++    "jne 8f",
++    "inc rdx",
++    "inc rcx",
++    "dec r8",
++    "jnz 7b",
++    "6:",
++    "vzeroupper",
++    "xor eax, eax",
++    "ret",
++    "8:",
++    "vzeroupper",
++    "mov eax, 1",
++    "ret",
++    ".globl larp_compare_in_place_avx2_end",
++    "larp_compare_in_place_avx2_end:",
++    ".globl larp_compare_in_place_avx2_fault",
++    "larp_compare_in_place_avx2_fault:",
++    "vzeroupper",
++    "mov eax, 2",
++    "ret",
++    ".seh_endproc",
+ );
+ 
+ #[cfg(target_arch = "x86_64")]
+@@ -269,6 +340,8 @@ unsafe extern "C" {
+     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+     /// Requires at least one complete 256-byte block.
+     fn larp_read_in_place_avx2_compact(dst: *mut u8, src: *const u8, len: usize) -> u32;
++    /// Compares `len` bytes at `src` against `held` in place; 0 = equal, 1 = diff, 2 = fault.
++    fn larp_compare_in_place_avx2(held: *const u8, src: *const u8, len: usize) -> u32;
+     /// The guarded range `[at, end)` and its fault exit. The AVX2 range
+     /// covers both copy loops, including the original epilogue and alignment
+     /// padding before the compact entry. The fault exit lies outside it.
+@@ -278,6 +351,9 @@ unsafe extern "C" {
+     static larp_read_in_place_avx2_at: u8;
+     static larp_read_in_place_avx2_end: u8;
+     static larp_read_in_place_avx2_fault: u8;
++    static larp_compare_in_place_avx2_at: u8;
++    static larp_compare_in_place_avx2_end: u8;
++    static larp_compare_in_place_avx2_fault: u8;
+ }
+ 
+ #[cfg(target_arch = "x86_64")]
+@@ -331,6 +407,8 @@ fn install() {
+             let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+             let avx2_at = std::ptr::addr_of!(larp_read_in_place_avx2_at) as usize;
+             let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
++            let cmp_at = std::ptr::addr_of!(larp_compare_in_place_avx2_at) as usize;
++            let cmp_end = std::ptr::addr_of!(larp_compare_in_place_avx2_end) as usize;
+             if rip >= at && rip < end {
+                 context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                 return EXCEPTION_CONTINUE_EXECUTION;
+@@ -339,6 +417,10 @@ fn install() {
+                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                 return EXCEPTION_CONTINUE_EXECUTION;
+             }
++            if rip >= cmp_at && rip < cmp_end {
++                context.Rip = std::ptr::addr_of!(larp_compare_in_place_avx2_fault) as u64;
++                return EXCEPTION_CONTINUE_EXECUTION;
++            }
+             EXCEPTION_CONTINUE_SEARCH
+         }
+     }
+@@ -531,6 +613,32 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+     }
+ }
+ 
++/// Fault-guarded direct AVX2 comparison of `src` against `held` without copying
++/// into a scratch buffer. Returns `Some(true)` if equal, `Some(false)` if different,
++/// or `None` if a page fault occurred (or AVX2 is unavailable).
++pub(crate) fn compare_known(src: *const u8, held: *const u8, len: usize) -> Option<bool> {
++    #[cfg(target_arch = "x86_64")]
++    {
++        static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if !*HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
++            return None;
++        }
++        install();
++        // SAFETY: `held` is readable caller memory of `len` bytes; any fault reading
++        // `src` is caught by `on_fault` and returns 2.
++        match unsafe { larp_compare_in_place_avx2(held, src, len) } {
++            0 => Some(true),
++            1 => Some(false),
++            _ => None,
++        }
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        let _ = (src, held, len);
++        None
++    }
++}
++
+ #[cfg(target_arch = "x86_64")]
+ #[test]
+ fn in_place_write_preserves_bytes_between_runs() {
 diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
 index b2c3a80..cf807ac 100644
 --- a/crates/larp-gpu/src/shader_cache.rs
