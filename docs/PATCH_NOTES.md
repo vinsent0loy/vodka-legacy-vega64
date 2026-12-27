@@ -79,3 +79,36 @@
 ## Как откатить любую часть
 - Все правки собраны в одном патче `vodka-092a-vega64.patch` поверх `fd6a184`.
 - Любую поведенческую оптимизацию можно выключить на лету через `profiles/gcn5-wave64-8g.env` без пересборки (`LARP_MESH_PRUNE_OUTPUTS=0`, `LARP_SKIP_SHADOW_MESH=0`, `LARP_AMBIENT_THROTTLE=0`, `LARP_LANG=en`).
+
+
+---
+
+## Release `v0.9.2-a-vega64-r2` Additions (Waves 1–4)
+
+### Wave 1 — RT-absent CPU skip, SLRU mip protection, `by-hand` compute shaders (`space2`), barrier dedup
+- `apps/larp/src/hooks/ray_scene.rs`, `apps/larp/src/hooks.rs`, `apps/larp/src/run.rs`, `crates/larp-gpu/src/rt.rs`, `crates/larp-gpu/src/lib.rs`:
+  - Ported `LARP_RT_ABSENT_SCENE` (`COROQ_RT_ABSENT_SCENE`) from Coroq 1.5.1. Verifies exact retail BLAKE3 hash and 3 byte signatures before hooking `PREPARED` and `ASKED`. When `larp_gpu::raytracing_unused()` is true, puts the title's per-frame RT scene preparation into its menu-rest state (`−6–7 ms` CPU/frame, zero visual loss).
+- `crates/larp-gpu/src/mips/kept_again.rs`, `crates/larp-gpu/src/mips.rs`:
+  - Ported SLRU/2Q re-entry protection (`LARP_KEPT_AGAIN`, default ON for `<10 GiB` GPUs) from `vlarperz3n`.
+- `crates/larp-gpu/src/pipeline/by_hand.rs`, `crates/larp-gpu/src/pipeline.rs`, `shaders/by-hand/*`:
+  - Ported 10 Coroq hand-written compute shaders (opt-in `LARP_BY_HAND=1`, sub-switches `LARP_BY_HAND_SUN=0` / `LARP_BY_HAND_SORTS=0`). Excluded `34fb51b8a0312e82` and guarded with `!ambient` to keep non-RT `ambient.rs` intact.
+  - Remapped all 155 promoted table SRV/UAV bindings from Coroq's `space4` to Vodka Legacy's `space2` (`PROMOTED_TABLE_SRV_SPACE`) and recompiled all 10 `.compute.dxil` cleanly with DXC `cs_6_6` (`10/10` pass `dxil-spirv` on `vkd3d-proton`).
+- `crates/larp-gpu/src/barriers.rs`:
+  - Removed duplicate compute-queue `Vec` allocation in `record_textures` (`record()` already sanitizes compute lists).
+
+### Wave 2 — Lock-free `pieces` reads, `poolfull`, `cull_area` f64
+- `crates/larp-gpu/src/pieces/apart.rs`, `crates/larp-gpu/src/pieces.rs`:
+  - Ported place-striped read table (`LARP_PIECES_READ_APART`, default ON) removing global mutex contention on hot `system()`, `readable()`, and `readable_unwritten()` lookups.
+- `apps/larp/src/poolfull.rs`, `apps/larp/src/hooks/cull_area.rs`, `crates/larp-game/src/cull_area.rs`, `crates/larp-game/src/hooks.rs`:
+  - Ported safe empty return for full element-pool `int3` trap (`title+0xC32642`) and `f64` far-corner recomputation for nearby full-detail culling (`LARP_CULL_AREA`).
+
+### Wave 3 & Wave 4 — `LASTING_CHANGED_PAGES` (AVX2) & `PC_TILES_AHEAD`
+- `crates/larp-gpu/src/heapfeed/lasting.rs`, `crates/larp-gpu/src/heapfeed/lasting/doubts.rs`, `crates/larp-gpu/src/heapfeed.rs`:
+  - Ported Coroq 1.5.1 `LARP_LASTING_CHANGED_PAGES` with thread-local `ACTIVE_HELD` integration in `heapfeed::take()` and `in_doubt` tracking in `cards_own()`. Cuts lasting `WriteBack` uploads from `~32+ MB/frame` down to `0.15–0.32 MB/frame` (`0.0 pages in doubt`).
+  - Added runtime-dispatched 128-byte unrolled AVX2 `alike_avx2()` with scalar fallback for full `x86_64` portability.
+- `crates/larp-gpu/src/heaps.rs`:
+  - Added `LARP_PC_TILES_AHEAD` (`"larp-shared-heaps"` background worker) mirroring `request_growth` for `Kind::Shared` PC tile heaps when free room drops below `2 * MOST` (`32 MiB`) and `!low_ram()`.
+
+### Profile & Wine Startup Fix
+- `profiles/gcn5-wave64-8g.env`:
+  - Added `DISABLE_LSFGVK=1` (prevents broken global `VK_LAYER_LSFGVK_frame_generation` errors during `vkCreateInstance`), `LARP_PIPELINE_WORKERS=4` (prevents `wine-cachyos 11.0` `ntdll/heap.c` critical-section startup deadlocks on cold pipeline caches), and `LARP_BY_HAND=1`.

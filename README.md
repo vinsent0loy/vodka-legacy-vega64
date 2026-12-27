@@ -1,9 +1,9 @@
-# Vodka Legacy v0.9.2-a — AMD GCN5 / RX Vega 64 Edition
+# Vodka Legacy v0.9.2-a — AMD GCN5 / RX Vega 64 Edition (`r2`)
 
-> [!WARNING]
-> **Экспериментальная сборка (`Pre-release`).** Часть последних правок (`ambient.rs`, `descriptor.rs`, `regions.rs`, прозрачность воды `1.0×`) прошла проверку компиляцией и полным прогревом шейдеров/пайплайнов, но ещё проходит живое тестирование. Обязательно делайте бэкап папки `data/` (сейвов) и текущей установки перед обновлением.
+> [!NOTE]
+> **Актуальный релиз: [`v0.9.2-a-vega64-r2`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r2).** Полный цикл оптимизаций (Волны 1–4) прошёл многочасовое живое тестирование в открытом мире и квестах (`0` крэшей, `0` стартовых дедлоков, **`+25%` FPS** и падение тяжёлых фризов >100 ms с `50+` до `4`). Перед обновлением всё равно рекомендуется делать бэкап `data/` (сейвов).
 
-Оптимизированный пакет патчей, шейдерных подмен (`Wave64` / `no_rt`) и инструментов профилирования поверх **Vodka Legacy `v0.9.2-a`** (база `fd6a184`) для **AMD Radeon RX Vega 56 / 64 (GCN5 / Vega 10)** и совместимых 8 ГБ GPU без аппаратных Mesh Shaders и RT.
+Оптимизированный пакет патчей, шейдерных подмен (`Wave64` / `no_rt` + совместимость с `Wave32`) и инструментов профилирования поверх **Vodka Legacy `v0.9.2-a`** (база `fd6a184`) для **AMD Radeon RX Vega 56 / 64 (GCN5 / Vega 10)** и совместимых старых 8 ГБ GPU без аппаратных Mesh Shaders и RT (`RX 5700 XT`, `GTX 1080 Ti / 16xx`).
 
 > **Disclaimer:** Репозиторий и релизы **не содержат** игровых файлов, сейвов, ключей или декомпилированного кода игры. Для работы требуется собственная легально установленная копия (`Xbox Series X 1.0.2.1`, используется профиль `Series S`).
 
@@ -19,7 +19,7 @@
 - **Диск:** SSD/NVMe (~2–4 ГБ свободного места под прогретые кеши `cache/shaders` и `cache/mesa`).
 
 ### Софт (Linux — основная целевая платформа)
-- **Драйвер:** `Mesa RADV` `26.x+` (проверено на `Mesa 26.3.2`, CachyOS / Arch Linux).
+- **Драйвер:** `Mesa RADV` `26.x+` (проверено на `Mesa 26.3.3`, ядро `linux-cachyos 7.4.0-6`, CachyOS / Arch Linux).
 - **Слой DX12→Vulkan:** `vkd3d-proton` `3.2.0+` (с поддержкой `descriptor_heap` и smart GTT spill).
 - **Wine / Proton:** `Proton 10/11` или `proton-cachyos` (`slr`).
 - **Дополнительно для сборки из исходников:** `rustup` + `cargo-xwin`, `dxc` (DirectX Shader Compiler), `FFX SDK`.
@@ -29,16 +29,36 @@
 
 ---
 
+## Замеры производительности (`r2`, RX Vega 64 / 8 GiB / 1080p / `no_rt=true`)
+
+| Этап | FPS avg | FPS min / max | CPU `prep` avg | `gpu_wait` avg | Хитчи >100 ms (max `dt`) |
+|---|---:|---:|---:|---:|---:|
+| База (`r1`, до Волн 1–4) | `15.9–16.4` | `6.9 / 21.8` | `8.5–9.8 ms` | `22.4–25.4 ms` | `50+` (`565–9036 ms`) |
+| **`v0.9.2-a-vega64-r2` (Волны 1–4)** | **`20.29`** (**`+25%`**) | **`15.60 / 27.30`** | **`6.58 ms`** | **`7.72 ms`** | **`4`** (**`183.6 ms`**) |
+
+---
+
 ## Что изменено относительно чистой базы `v0.9.2-a` (`fd6a184`)
 
-- **Патч исходников (`vodka-092a-vega64.patch`, `38 files, +2405/-641`):**
-  - Порты оптимизаций `Vlarperz3n`: `title_jobs`, `presentfast`, `joinwake`, `LARP_AMBIENT_THROTTLE`.
-  - Авто-локализация оверлея и меню `F10` (`RU`/`EN`, встроенные шрифты `NotoSans`).
-  - `mesh_emu`: `RING=128`, `immediate_scope_allowed`, `LARP_MESH_PRUNE_OUTPUTS=2` (`mesh_depth_packed_shader` — `-62%` трафика HBM2 на проходах глубины/CSM), `csm_snapshot` с CBV-компенсацией.
-  - `ambient.rs`: исправление компиляции `WORLD_BOUND + BOUND_SKY`, bounds-clamping и NaN/Inf-защита.
-  - Порты фиксов из `larpcity`: `89f406c` (`descriptor.rs` — копирование дескрипторов без `Vec`-аллокаций) и `1b3be7d` (`regions.rs` — очистка освобождённых адресных диапазонов `forget_freed`).
+- **Патч исходников (`vodka-092a-vega64.patch`, `124 files, +9642/-718`):**
+  - **Волны 1–4 (`r2`, порты Coroq 1.5.1 + Vlarperz3n + собственные оптимизации):**
+    - `LARP_RT_ABSENT_SCENE=1` (`apps/larp/src/hooks/ray_scene.rs`, Coroq 1.5.1): при `no_rt=true` переводит ежекадровую подготовку RT-сцены на CPU в штатный режим покоя (`−6–7 ms` CPU/кадр, 0 потерь картинки; `=0` отключает).
+    - `LARP_LASTING_CHANGED_PAGES=1` (`crates/larp-gpu/src/heapfeed/lasting.rs`, Coroq 1.5.1 + runtime AVX2 `alike_avx2`): поблочное сравнение 4 КБ страниц `WriteBack`-анонсов (`8..64 MiB`) — режет upload CPU→GPU до **`0.15–0.32 МБ/кадр`** (`0.0 pages in doubt`; `=0` отключает).
+    - `LARP_PIECES_READ_APART=1` (`crates/larp-gpu/src/pieces/apart.rs`, Vlarperz3n): place-striped таблица чтений убирает конкуренцию на глобальном мьютексе `pieces` (`=0` отключает).
+    - `LARP_PC_TILES_AHEAD=1` (`crates/larp-gpu/src/heaps.rs`): фоновый поток `"larp-shared-heaps"` заранее досоздаёт `Kind::Shared` PC-тайлы при остатке `<32 MiB`, убирая синхронные `CreateHeap()` фризы на 8 ГБ VRAM (`=0` отключает).
+    - `LARP_KEPT_AGAIN=1` (`crates/larp-gpu/src/mips/kept_again.rs`, Vlarperz3n): SLRU/2Q-защита повторно запрошенных мипов для карт `<10 GiB` (`=0` отключает).
+    - `LARP_BY_HAND=1` (opt-in, `shaders/by-hand/` + `pipeline/by_hand.rs`): 10 ручных compute-шейдеров Coroq, перемапленных `space4 → space2` и пересобранных через DXC `cs_6_6` (`10/10` проходят `dxil-spirv`, строго без `34fb51b8a0312e82` и с защитой `!ambient`; суб-флаги `LARP_BY_HAND_SUN=0`, `LARP_BY_HAND_SORTS=0`).
+    - `LARP_MESH_PREP_BATCH=1` + `pow2` fast-path (`mesh_emu.rs`): батчинг indirect prep-диспатчей (`100%` попаданий, `mesh emulation prepare ~0.56–0.60 ms/frame`).
+    - `poolfull.rs` + `cull_area.rs` (Vlarperz3n): безопасный возврат вместо `int3`-ловушки element pool и расчёт дальних углов зоны куллинга в `f64`.
+    - `barriers.rs`: убрана двойная аллокация `Vec` в `record_textures` на compute-очереди.
+  - **База `r1` (Vega 64 / GCN5 стек):**
+    - Порты `Vlarperz3n`: `title_jobs`, `presentfast`, `joinwake`, `LARP_AMBIENT_THROTTLE`.
+    - Авто-локализация оверлея и меню `F10` (`RU`/`EN`, встроенные шрифты `NotoSans`).
+    - `mesh_emu`: `RING=128`, `immediate_scope_allowed`, `LARP_MESH_PRUNE_OUTPUTS=2` (`mesh_depth_packed_shader` — `-62%` трафика HBM2 на проходах глубины/CSM), `csm_snapshot` с CBV-компенсацией.
+    - `ambient.rs`: исправление компиляции `WORLD_BOUND + BOUND_SKY`, bounds-clamping и NaN/Inf-защита.
+    - Порты фиксов из `larpcity`: `89f406c` (`descriptor.rs`) и `1b3be7d` (`regions.rs`).
 - **`shader-replace/`:** 105 актуальных Wave64 / `no_rt` DXIL-подмен (`refused=0`, прозрачность воды `1.0×`).
-- **`profiles/gcn5-wave64-8g.env`:** выверенный профиль окружения под Vega 64 / 8 GiB (проверен на отсутствие мёртвых флагов).
+- **`profiles/gcn5-wave64-8g.env`:** выверенный профиль окружения под Vega 64 / 8 GiB, включая **`DISABLE_LSFGVK=1` + `LARP_PIPELINE_WORKERS=4`** (устраняет стартовый дедлок кучи Wine `ntdll/heap.c` на холодном кеше) и `LARP_BY_HAND=1`.
 - **`scripts/`:**
   - `play-vodka.sh` — основной скрипт запуска, бенчмарка и прогрева (`prepare --pipelines`).
   - `parse-card-times.py` — парсер `LARP_CARD_TIMES=1` (топ GPU-проходов в мс/% кадра + проверка здоровья лога).
@@ -51,7 +71,7 @@
 
 ## Быстрая установка (Linux, `release-portable`)
 
-1. Скачай `vodka-092a-vega64-release-portable-2026-12-27.zip` со страницы **Releases**.
+1. Скачай `vodka-092a-vega64-r2-portable-2026-12-27.zip` со страницы **Releases**.
 2. Распакуй в папку твоей установки Vodka (сделай бэкап старых `vodka.exe`, `shader-replace/` и `data/` перед заменой!).
 3. Скопируй содержимое `scripts/` в корень папки Vodka и сделай их исполняемыми:
    ```bash
@@ -103,7 +123,7 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --bin vodka
 
 ## Кредиты и благодарности
 - Базовый проект: **Vodka Legacy** (`v0.9.2-a`, `fd6a184`).
-- Вдохновение и отдельные порты оптимизаций: **larpcity**, **Vlarperz3n**, **Darner**.
+- Вдохновение и отдельные порты оптимизаций: **Coroq (`v1.5.1`)**, **Vlarperz3n (`v0.3.1`)**, **larpcity**, **Darner**.
 
 ---
 
