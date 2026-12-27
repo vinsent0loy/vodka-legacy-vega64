@@ -88,14 +88,28 @@ if [ "${1:-}" = "prepare" ]; then
     exit "${PIPESTATUS[0]}"
 fi
 
-# Auto-watchdog: closes vodka.exe cleanly if 8 GB VRAM overflows and freezes the desktop
+# Auto-watchdog: closes vodka.exe cleanly if 8 GB VRAM overflows or Wine hits startup heap deadlock
+find_amd_vram_file() {
+    local c
+    for c in /sys/class/drm/card[0-9]/device; do
+        if [ -r "$c/vendor" ] && [ "$(cat "$c/vendor" 2>/dev/null)" = "0x1002" ] && [ -r "$c/mem_info_vram_used" ]; then
+            echo "$c/mem_info_vram_used"
+            return 0
+        fi
+    done
+    echo "/sys/class/drm/card0/device/mem_info_vram_used"
+}
+
 start_vram_watchdog() {
-    local vram_file="/sys/class/drm/card1/device/mem_info_vram_used"
+    local vram_file
+    vram_file="$(find_amd_vram_file)"
     local low_fps_strikes=0
-    local high_vram_strikes=0
-    sleep 25
+    local startup_stall_ticks=0
+    local prev_log_sz=0
+    local rendering_started=0
+    sleep 8
     while true; do
-        sleep 3
+        sleep 2
         local vpid
         vpid="$(ps -eo pid,args | grep -E 'vodka\.exe|gamescope.*vodka' | grep -v grep | awk '{print $1}' | tr '\n' ' ')"
         [ -z "$vpid" ] && exit 0
@@ -109,21 +123,40 @@ start_vram_watchdog() {
         local last_fps_line
         last_fps_line="$(grep -aE 'larp_gpu::host: [0-9]+\.[0-9]+ fps,' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)"
         if [ -n "$last_fps_line" ]; then
+            rendering_started=1
             fps_int="$(echo "$last_fps_line" | sed -nE 's/.*larp_gpu::host: ([0-9]+)\.[0-9]+ fps,.*/\1/p')"
             draws_int="$(echo "$last_fps_line" | sed -nE 's/.* ([0-9]+) draws\/frame.*/\1/p')"
             fps_int="${fps_int:-99}"
             draws_int="${draws_int:-0}"
         fi
 
-        if [ "$draws_int" -eq 0 ] && grep -aq 'main process heap section.*wait timed out' "$LOG_FILE" 2>/dev/null; then
-            echo "[WATCHDOG] Обнаружен дедлок кучи Wine при старте (ntdll/heap.c) — закрываю зависший vodka.exe ($vpid) и сбрасываю wineserver" | tee -a "$LOG_FILE"
-            touch "$HEAP_DEADLOCK_FLAG"
-            command -v notify-send >/dev/null 2>&1 && notify-send "GTA VI Watchdog" "Дедлок Wine при старте — сбрасываю wineserver и перезапускаю игру" || true
-            kill -15 $vpid 2>/dev/null || true
-            sleep 2
-            kill -9 $vpid 2>/dev/null || true
-            "$WINESERVER" -k 2>/dev/null || true
-            exit 0
+        if [ "$rendering_started" -eq 0 ]; then
+            local cur_log_sz
+            cur_log_sz="$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)"
+            local heap_deadlock=0
+            if grep -aq 'main process heap section.*wait timed out' "$LOG_FILE" 2>/dev/null; then
+                heap_deadlock=1
+            elif [ "$cur_log_sz" -gt 2000 ] && [ "$cur_log_sz" -eq "$prev_log_sz" ]; then
+                startup_stall_ticks=$((startup_stall_ticks + 1))
+                # 7 ticks * 2s = 14s without any log progress before first frame
+                if [ "$startup_stall_ticks" -ge 7 ]; then
+                    heap_deadlock=1
+                fi
+            else
+                startup_stall_ticks=0
+                prev_log_sz="$cur_log_sz"
+            fi
+
+            if [ "$heap_deadlock" -eq 1 ]; then
+                echo "[WATCHDOG] Обнаружен стартовый дедлок Wine (ntdll/heap.c, лог замер на ${cur_log_sz} B) — закрываю зависший vodka.exe ($vpid) и сбрасываю wineserver" | tee -a "$LOG_FILE"
+                touch "$HEAP_DEADLOCK_FLAG"
+                command -v notify-send >/dev/null 2>&1 && notify-send "GTA VI Watchdog" "Стартовый дедлок Wine — сбрасываю wineserver и перезапускаю игру" || true
+                kill -15 $vpid 2>/dev/null || true
+                sleep 2
+                kill -9 $vpid 2>/dev/null || true
+                "$WINESERVER" -k 2>/dev/null || true
+                exit 0
+            fi
         fi
 
         if [ "$vram_mb" -ge 7950 ] && [ "$draws_int" -gt 200 ] && [ "$fps_int" -lt 6 ]; then
@@ -142,6 +175,12 @@ start_vram_watchdog() {
         fi
     done
 }
+
+# Rotate oversized plugin log (> 512 KiB) so it doesn't grow indefinitely
+if [ -f "$VODKA_DIR/plugins/protagonist-swap.log" ] && [ "$(stat -c%s "$VODKA_DIR/plugins/protagonist-swap.log" 2>/dev/null || echo 0)" -gt 524288 ]; then
+    tail -n 200 "$VODKA_DIR/plugins/protagonist-swap.log" > "$VODKA_DIR/plugins/protagonist-swap.log.tmp" && \
+        mv -f "$VODKA_DIR/plugins/protagonist-swap.log.tmp" "$VODKA_DIR/plugins/protagonist-swap.log"
+fi
 
 XBOX_RECENTER_PID=""
 if [ -x "$VODKA_DIR/xbox-recenter.py" ] && ! pgrep -f "xbox-recenter\.py" >/dev/null 2>&1; then
@@ -163,7 +202,8 @@ if command -v game-performance >/dev/null 2>&1; then
     RUN_PREFIX=(game-performance)
 fi
 
-for attempt in 1 2; do
+MAX_START_ATTEMPTS=4
+for attempt in $(seq 1 "$MAX_START_ATTEMPTS"); do
     rm -f "$HEAP_DEADLOCK_FLAG"
     start_vram_watchdog &
     WATCHDOG_PID=$!
@@ -178,8 +218,9 @@ for attempt in 1 2; do
     kill "$WATCHDOG_PID" 2>/dev/null || true
     WATCHDOG_PID=""
 
-    if [ -f "$HEAP_DEADLOCK_FLAG" ] && [ "$attempt" -eq 1 ]; then
-        echo "[PLAY-VODKA] Стартовый дедлок Wine (ntdll/heap.c) — wineserver сброшен, автоперезапуск (попытка 2/2)..."
+    if [ -f "$HEAP_DEADLOCK_FLAG" ] && [ "$attempt" -lt "$MAX_START_ATTEMPTS" ]; then
+        next_attempt=$((attempt + 1))
+        echo "[PLAY-VODKA] Стартовый дедлок Wine (ntdll/heap.c) — wineserver сброшен, автоперезапуск (попытка ${next_attempt}/${MAX_START_ATTEMPTS})..."
         rm -f "$HEAP_DEADLOCK_FLAG"
         sleep 2
         continue
