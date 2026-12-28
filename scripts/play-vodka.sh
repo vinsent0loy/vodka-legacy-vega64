@@ -7,9 +7,20 @@ GAME_DIR_WIN='Z:\mnt\data\GTA\Grand Theft Auto VI'
 GAME_EXE_WIN='Z:\mnt\data\GTA\Grand Theft Auto VI\game_scarlett_master.exe'
 VODKA_EXE_WIN='Z:\mnt\data\Vodka-Legacy\vodka.exe'
 
-# Use system CachyOS Mesa 26.3.2 RADV by default (set USE_SYSTEM_MESA=0 for xmem's Mesa 26.3.1)
+# Isolated RADV 26.3.3 (HEADROOM=640 + PRIO=2) by default; USE_EXP_MESA=0 -> system Mesa, USE_EXP_MESA=dev -> 27.0-devel
+USE_EXP_MESA="${USE_EXP_MESA:-1}"
+EXP_ICD_2633="$VODKA_DIR/refs/gfx9-ngg-study/bench/radeon_2633_icd.x86_64.json"
+EXP_ICD_DEV="$VODKA_DIR/refs/gfx9-ngg-study/bench/radeon_exp_icd.x86_64.json"
 USE_SYSTEM_MESA="${USE_SYSTEM_MESA:-1}"
-if [ "$USE_SYSTEM_MESA" = "1" ] && [ -r "/usr/share/vulkan/icd.d/radeon_icd.json" ]; then
+if [ "$USE_EXP_MESA" = "dev" ] && [ -r "$EXP_ICD_DEV" ]; then
+    export VK_DRIVER_FILES="$EXP_ICD_DEV"
+    export RADV_VEGA_VRAM_HEADROOM_MB="${RADV_VEGA_VRAM_HEADROOM_MB:-640}"
+    export RADV_VEGA_VRAM_PRIO="${RADV_VEGA_VRAM_PRIO:-2}"
+elif [ "$USE_EXP_MESA" = "1" ] && [ -r "$EXP_ICD_2633" ]; then
+    export VK_DRIVER_FILES="$EXP_ICD_2633"
+    export RADV_VEGA_VRAM_HEADROOM_MB="${RADV_VEGA_VRAM_HEADROOM_MB:-640}"
+    export RADV_VEGA_VRAM_PRIO="${RADV_VEGA_VRAM_PRIO:-2}"
+elif [ "$USE_SYSTEM_MESA" = "1" ] && [ -r "/usr/share/vulkan/icd.d/radeon_icd.json" ]; then
     export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/radeon_icd.json"
 else
     export VK_DRIVER_FILES="$XMEM_DIR/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json"
