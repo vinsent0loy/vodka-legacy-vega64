@@ -1,7 +1,7 @@
-# Vodka Legacy v0.9.2-a — AMD GCN5 / RX Vega 64 Edition (`r2`)
+# Vodka Legacy v0.9.2-a — AMD GCN5 / RX Vega 64 Edition (`r3`)
 
 > [!NOTE]
-> **Актуальный релиз: [`v0.9.2-a-vega64-r2`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r2).** Полный цикл оптимизаций (Волны 1–4) прошёл многочасовое живое тестирование в открытом мире и квестах (`0` крэшей, `0` стартовых дедлоков, **`+25%` FPS** и падение тяжёлых фризов >100 ms с `50+` до `4`). Перед обновлением всё равно рекомендуется делать бэкап `data/` (сейвов).
+> **Актуальный релиз: [`v0.9.2-a-vega64-r3`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r3).** Включает устранение глобальных WFI-барьеров (`LARP_MESH_PS_UAV_BATCH=1`, `imm_global=0`), `Stage 3 Execution Scheduler` (`carriers` в ~2× меньше), прямой AVX2 `compare_known` (`prep` в ~2× быстрее), `LARP_MOD_HOOK_QUIET_MS=2500` и мягкий `hwm` decay. Проверено на 43-минутной живой сессии (медиана `20.00 FPS` @ `5 498` draws, `evicted_held=0`, чистый выход, без визуальных артефактов). Перед обновлением рекомендуется делать бэкап `data/` (сейвов).
 
 Оптимизированный пакет патчей, шейдерных подмен (`Wave64` / `no_rt` + совместимость с `Wave32`) и инструментов профилирования поверх **Vodka Legacy `v0.9.2-a`** (база `fd6a184`) для **AMD Radeon RX Vega 56 / 64 (GCN5 / Vega 10)** и совместимых старых 8 ГБ GPU без аппаратных Mesh Shaders и RT (`RX 5700 XT`, `GTX 1080 Ti / 16xx`).
 
@@ -25,14 +25,87 @@ irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/insta
 
 ---
 
-## Что и для чего качать ([Releases `v0.9.2-a-vega64-r2`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r2))
+## Что и для чего качать ([Releases `v0.9.2-a-vega64-r3`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r3))
 
 | Файл | Для кого и зачем нужен | Для каких видеокарт |
 |---|---|---|
-| **[`vodka-092a-vega64-r2-portable-2026-12-27.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r2/vodka-092a-vega64-r2-portable-2026-12-27.zip)** (`~16 МБ`) | **Основной архив для игроков (готовая сборка).** Внутри портативный `vodka.exe` (работает на любом `x86-64` CPU AMD/Intel, без привязки к `znver3`), профиль `profiles/gcn5-wave64-8g.env`, скрипты и патч. Просто распаковать в папку Vodka. | **AMD RX Vega 56 / 64**, **RX 570 / 580 / 590 8 ГБ**, **RX 5700 XT**, **GTX 1060 / 1080 Ti / 16xx** и другие 8+ ГБ GPU без аппаратных RT / Mesh Shaders (совместим с Wave64 и Wave32). |
-| **[`vodka-092a-vega64-r2-source-2026-12-27.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r2/vodka-092a-vega64-r2-source-2026-12-27.zip)** (`~33 МБ`) | **Полные исходники для самостоятельной сборки.** Дерево `Vodka Legacy v0.9.2-a` со всеми патчами (Волны 1–4 + фикс компенсации дальних теней) — если хотите собрать `vodka.exe` с флагами под свой процессор (например, `-C target-cpu=znver3`). | Любые, поддерживаемые Vodka Legacy. |
+| **[`vodka-092a-vega64-r3-portable-2026-12-29.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-portable-2026-12-29.zip)** (`~16 МБ`) | **Основной архив для игроков (готовая сборка).** Внутри портативный `vodka.exe` (работает на любом `x86-64` CPU AMD/Intel, без привязки к `znver3`), профиль `profiles/gcn5-wave64-8g.env`, патч и заметки релиза. Распаковать в папку Vodka. | **AMD RX Vega 56 / 64**, **RX 570 / 580 / 590 8 ГБ**, **RX 5700 XT**, **GTX 1060 / 1080 Ti / 16xx** и другие 8+ ГБ GPU без аппаратных RT / Mesh Shaders (совместим с Wave64 и Wave32). |
+| **[`vodka-092a-vega64-r3-source-2026-12-29.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-source-2026-12-29.zip)** (`~33 МБ`) | **Полные исходники для самостоятельной сборки.** Дерево `Vodka Legacy v0.9.2-a` со всеми патчами `r1–r3` — если хотите собрать `vodka.exe` с флагами под свой процессор (например, `-C target-cpu=znver3`). | Любые, поддерживаемые Vodka Legacy. |
 | **[`vodka-092a-vega64.patch`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/vodka-092a-vega64.patch)** | **Чистый бинарный git-патч** поверх официального `Vodka Legacy v0.9.2-a` (`fd6a184`) — для мейнтейнеров и переноса правок в свой форк. | — |
-| **[`profiles/gcn5-wave64-8g.env`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/profiles/gcn5-wave64-8g.env)** | **Готовый профиль окружения для Linux** (оптимальные флаги `LARP_*`, фикс стартового дедлока Wine `DISABLE_LSFGVK=1` + `LARP_PIPELINE_WORKERS=4`). | AMD GCN5 / Polaris / 8 ГБ VRAM на Linux (Mesa RADV + vkd3d-proton). |
+| **[`profiles/gcn5-wave64-8g.env`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/profiles/gcn5-wave64-8g.env)** | **Готовый профиль окружения для Linux** (оптимальные флаги `LARP_*`, `LARP_MESH_ARENA_MB=160`, `LARP_CARRIERS=1`, `LARP_MOD_HOOK_QUIET_MS=2500`, `LARP_BY_HAND=0`). | AMD GCN5 / Polaris / 8 ГБ VRAM на Linux (Mesa RADV + vkd3d-proton). |
+
+---
+
+## Куда положить игру и как всё подцепить
+
+Игра и Vodka хранятся в **двух отдельных папках** — смешивать файлы игры с `vodka.exe` **не нужно**:
+
+```text
+1) Папка игры (твоя копия Xbox Series X 1.0.2.1):
+   Linux:   /mnt/data/GTA/Grand Theft Auto VI/game_scarlett_master.exe
+   Windows: D:\Games\Grand Theft Auto VI\game_scarlett_master.exe
+
+2) Папка Vodka (рабочая директория слоя):
+   Linux:   /mnt/data/Vodka-Legacy/
+   Windows: D:\Vodka-Legacy\
+   ├── vodka.exe                     ← из архива релиза r3
+   ├── profiles/gcn5-wave64-8g.env   ← из архива релиза r3
+   ├── shader-replace/               ← из этого репозитория (105 Wave64/no_rt DXIL-подмен)
+   ├── play-vodka.sh                 ← из папки scripts/ этого репозитория (для Linux)
+   ├── data/                         ← создаётся сама (сейвы и settings.ini)
+   ├── cache/                        ← создаётся сама (шейдеры и пайплайны)
+   └── mods/                         ← опционально (ViceHook / Kerosene и др.)
+```
+
+### Вариант 1: Linux (Proton / Wine + Mesa RADV + vkd3d-proton)
+
+1. Создай папку `Vodka-Legacy`, установи туда `vodka.exe` и `profiles/gcn5-wave64-8g.env` (через `install.sh` или вручную из `r3-portable.zip`), а также скопируй папки `shader-replace/` и `scripts/` из этого репозитория.
+2. Скопируй скрипты из `scripts/` в корень `Vodka-Legacy` и сделай их исполняемыми:
+   ```bash
+   cp scripts/* .
+   chmod +x play-vodka.sh parse-card-times.py bench-compare.py gta6-clear-caches.sh
+   ```
+3. Открой `play-vodka.sh` и поправь **5 строк в самом начале файла** под свои пути:
+   ```bash
+   VODKA_DIR="/путь/к/Vodka-Legacy"
+   GAME_DIR_WIN='Z:\путь\к\Grand Theft Auto VI'
+   GAME_EXE_WIN='Z:\путь\к\Grand Theft Auto VI\game_scarlett_master.exe'
+   export PROTON_DIR="/путь/к/proton"        # например, proton-cachyos / Proton 10/11
+   export WINEPREFIX="/путь/к/wine-prefix"   # префикс с vkd3d-proton 3.2.0+
+   ```
+   *(В Wine Linux-путь `/home/user/Games/...` записывается через диск `Z:` с обратными слешами: `'Z:\home\user\Games\...'`. Если нет кастомного RADV, поставь `USE_EXP_MESA=0` — скрипт возьмёт системную Mesa RADV.)*
+4. Один раз прогрей шейдеры и пайплайны (~10–15 мин):
+   ```bash
+   ./play-vodka.sh prepare --pipelines
+   ```
+5. Запускай игру:
+   ```bash
+   ./play-vodka.sh
+   ```
+
+### Вариант 2: Windows (нативный DX12)
+
+1. Распакуй `vodka.exe` из `vodka-092a-vega64-r3-portable-2026-12-29.zip` в папку `D:\Vodka-Legacy\`. При желании скопируй туда же `shader-replace/` из этого репозитория.
+2. **Если пользуешься лаунчером (например, AmericasLauncher):** просто замени `vodka.exe` на бинарник из релиза `r3` и укажи в лаунчере путь к `game_scarlett_master.exe`.
+3. **Если запускаешь напрямую из PowerShell / `.bat`** (в папке `D:\Vodka-Legacy\`):
+   - Один раз прогрей шейдеры и пайплайны:
+     ```powershell
+     .\vodka.exe prepare --pipelines "D:\Games\Grand Theft Auto VI\game_scarlett_master.exe"
+     ```
+   - Запусти игру (профиль `Series S` под 8 ГБ VRAM):
+     ```powershell
+     $env:LARP_ALLOW_NO_RT="1"
+     $env:LARP_WAVE64_GI="1"
+     $env:LARP_NORT_SUBMERGED_INTERFACE="1"
+     $env:LARP_MESH_ARENA_MB="160"
+     $env:LARP_MESH_PRUNE_OUTPUTS="2"
+     $env:LARP_MESH_HOIST_UAV_BARRIERS="1"
+     $env:LARP_CARRIERS="1"
+     $env:LARP_SKIP_SHADOW_MESH="throttle=4,3"
+     $env:LARP_BY_HAND="0"
+     .\vodka.exe run --execute --console series-s --card-budget 6200 --stream-budget 240 "D:\Games\Grand Theft Auto VI\game_scarlett_master.exe"
+     ```
+   *(Остальные флаги можно взять из [`profiles/gcn5-wave64-8g.env`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/profiles/gcn5-wave64-8g.env) и сохранить в свой `run-gta6.bat`.)*
 
 ---
 
@@ -56,12 +129,13 @@ irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/insta
 
 ---
 
-## Замеры производительности (`r2`, RX Vega 64 / 8 GiB / 1080p / `no_rt=true`)
+## Замеры производительности (`r3`, RX Vega 64 / 8 GiB / 1080p / `no_rt=true`)
 
-| Этап | FPS avg | FPS min / max | CPU `prep` avg | `gpu_wait` avg | Хитчи >100 ms (max `dt`) |
-|---|---:|---:|---:|---:|---:|
-| База (`r1`, до Волн 1–4) | `15.9–16.4` | `6.9 / 21.8` | `8.5–9.8 ms` | `22.4–25.4 ms` | `50+` (`565–9036 ms`) |
-| **`v0.9.2-a-vega64-r2` (Волны 1–4)** | **`20.29`** (**`+25%`**) | **`15.60 / 27.30`** | **`6.58 ms`** | **`7.72 ms`** | **`4`** (**`183.6 ms`**) |
+| Этап | FPS | Draws | CPU `prep` | `imm_global` / `carriers` |
+|---|---:|---:|---:|---:|
+| База (`r1`, до Волн 1–4) | `15.9–16.4` avg | `~5 500` | `8.5–9.8 ms` | `238–300` / `~180` |
+| `v0.9.2-a-vega64-r2` (Волны 1–4) | `20.29` avg | `~5 500` | `6.58 ms` | `238–300` / `~175` |
+| **`v0.9.2-a-vega64-r3` (43-мин сессия, `<=40 FPS`)** | **`20.00` med** (`27.6–28.5` улица / `22.1` средняя / `19.2` тяжёлый город `7.1k`) | `5 498` med | **`5.9 ms`** | **`0`** / **`~95` (`1.75×`)** |
 
 ---
 
@@ -96,30 +170,19 @@ irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/insta
 
 ---
 
-## Быстрая установка (Linux, `release-portable`)
+## Быстрые команды для диагностики и бенчмарков (Linux)
 
-1. Скачай `vodka-092a-vega64-r2-portable-2026-12-27.zip` со страницы **Releases**.
-2. Распакуй в папку твоей установки Vodka (сделай бэкап старых `vodka.exe`, `shader-replace/` и `data/` перед заменой!).
-3. Скопируй содержимое `scripts/` в корень папки Vodka и сделай их исполняемыми:
-   ```bash
-   chmod +x play-vodka.sh parse-card-times.py bench-compare.py gta6-clear-caches.sh
-   ```
-4. Очисти старые кеши и выполни полный прогрев шейдеров и пайплайнов (~10–15 мин, один раз):
-   ```bash
-   ./gta6-clear-caches.sh
-   ./play-vodka.sh prepare --pipelines
-   ```
-5. Запускай игру:
-   ```bash
-   # Обычный запуск:
-   ./play-vodka.sh
+```bash
+# Очистить старые кеши и пересобрать пайплайны (~10–15 мин):
+./gta6-clear-caches.sh
+./play-vodka.sh prepare --pipelines
 
-   # Запуск с замером GPU-проходов (без WaitIdle) и бенчмарком:
-   LARP_CARD_TIMES=1 ./play-vodka.sh --bench after
+# Запуск с замером GPU-проходов (без WaitIdle) и бенчмарком:
+LARP_CARD_TIMES=1 ./play-vodka.sh --bench after
 
-   # Разбор топ-15 самых тяжёлых GPU-проходов из лога:
-   ./parse-card-times.py logs/last.log --top=15
-   ```
+# Разбор топ-15 самых тяжёлых GPU-проходов из лога:
+./parse-card-times.py logs/last.log --top=15
+```
 
 ---
 

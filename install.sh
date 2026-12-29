@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-line installer for Vodka Legacy v0.9.2-a Vega64/GCN5 Edition (r2)
+# One-line installer for Vodka Legacy v0.9.2-a Vega64/GCN5 Edition (r3)
 # Usage:
 #   cd /path/to/Vodka-Legacy && curl -fsSL https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/install.sh | bash
 
 TARGET="${1:-$PWD}"
-URL="https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r2/vodka-092a-vega64-r2-portable-2026-12-27.zip"
+URL="https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-portable-2026-12-29.zip"
 TS="$(date +%Y%m%d_%H%M%S)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -15,7 +15,7 @@ mkdir -p "$TARGET"
 cd "$TARGET"
 
 echo "[1/4] Backup existing files (saves in data/ and mods/ are untouched)..."
-BKP="$TARGET/backups/pre-vega64-r2-$TS"
+BKP="$TARGET/backups/pre-vega64-r3-$TS"
 mkdir -p "$BKP"
 [ -f "$TARGET/vodka.exe" ] && cp -a "$TARGET/vodka.exe" "$BKP/"
 [ -f "$TARGET/profiles/gcn5-wave64-8g.env" ] && cp -a "$TARGET/profiles/gcn5-wave64-8g.env" "$BKP/"
@@ -41,4 +41,6 @@ fi
 echo "[4/4] Done!"
 echo "  Backup saved to: $BKP"
 echo "  Installed:       $TARGET/vodka.exe + profiles/gcn5-wave64-8g.env"
-echo "  Next step:       ./play-vodka.sh (or ./play-vodka.sh prepare --pipelines on first run)"
+echo "  Next step:       set GAME_EXE_WIN / PROTON_DIR in play-vodka.sh, then run:"
+echo "                   ./play-vodka.sh prepare --pipelines   (first time)"
+echo "                   ./play-vodka.sh                       (launch game)"
