@@ -1760,7 +1760,7 @@ index 6cd0142..72e236e 100644
                      if let Some(w) = &pass.world { run(&w.update, 1, 1, 1); }
                      if let Some(compact) = &pass.compact { run(compact, 1, 1, 1); }
 diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
-index 06df96c..b8aff61 100644
+index 06df96c..a072260 100644
 --- a/crates/larp-gpu/src/barriers.rs
 +++ b/crates/larp-gpu/src/barriers.rs
 @@ -134,7 +134,7 @@ pub(crate) const LAYOUT_COMMON: u32 = 0;
@@ -1772,7 +1772,26 @@ index 06df96c..b8aff61 100644
  const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
  pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
  pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
-@@ -554,15 +554,8 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
+@@ -450,6 +450,18 @@ pub(crate) fn can_prepend_upload(back: &[Texture], scoped: bool) -> bool {
+     !scoped || back.is_empty()
+ }
+ 
++/// Widens scoped return-to-resting barriers to `(SYNC_ALL, ACCESS_COMMON)` so
++/// an upload list can safely coalesce into the submission's `ExecuteCommandLists`
++/// batch without constraining the next title list's `SyncBefore`.
++pub(crate) fn widen_upload_returns(back: &mut [Texture]) {
++    for b in back {
++        if b.layout[1] != LAYOUT_UNDEFINED {
++            b.sync[1] = SYNC_ALL;
++            b.access[1] = ACCESS_COMMON;
++        }
++    }
++}
++
+ fn resting_scope(layout: u32, scoped: bool) -> (u32, u32) {
+     match layout {
+         LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+@@ -554,15 +566,8 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
      }
      match list.cast::<ID3D12GraphicsCommandList7>() {
          Ok(list7) => {
@@ -1790,7 +1809,7 @@ index 06df96c..b8aff61 100644
          }
          Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
      }
-@@ -2070,6 +2063,17 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
+@@ -2070,6 +2075,17 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
      record_wait(list, wait, wait.global());
  }
  
@@ -1808,7 +1827,24 @@ index 06df96c..b8aff61 100644
  fn record_wait(list: &HostList, _wait: Wait, global: Global) {
      #[cfg(feature = "diagnostics")]
      {
-@@ -2640,6 +2644,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+@@ -2585,6 +2601,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+     READ.with_borrow_mut(|read| {
+         self::read(count, groups, read);
+         read.prepare_for_list(list.compute);
++        let has_textures = !read.textures.is_empty() || !read.twins.is_empty() || !read.twin_waits.is_empty();
++        if has_textures {
++            list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Sync);
++        } else if !read.kept.is_empty() {
++            let hoisted = crate::mesh_emu::hoist_uav_barriers_enabled()
++                && list.mesh_emu_owe_uav_barrier();
++            if !hoisted {
++                list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Sync);
++            }
++        }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| {
+             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+@@ -2640,6 +2666,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                  std::iter::once(&twin.colour.texture).chain(twin.plane_if_made().map(|plane| &plane.texture))
              }));
          }
@@ -2081,7 +2117,7 @@ index 8b6e0d2..c533839 100644
      Ok(make_inner(view, at)?.map(|(kept, shift, shape, _)| (kept, shift, shape)))
  }
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index 827e175..ba83c3f 100644
+index 827e175..0a017d7 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -1107,8 +1107,6 @@ pub(crate) struct State {
@@ -2114,7 +2150,30 @@ index 827e175..ba83c3f 100644
      // Fed in the card's memory (`crate::heapfeed`): read where it is, at its
      // offset in the heap view. Its bytes are complete before the list is
      // closed (announced before, and the list's submission goes behind their
-@@ -7654,7 +7657,6 @@ impl State {
+@@ -7289,18 +7292,13 @@ impl Sent {
+                 let cw = self.const_words_mut(bp, param);
+                 let prev = cw.words();
+                 if prev.len() == values.len() {
+-                    let mut lo = 0usize;
+-                    while lo < values.len() && prev[lo] == values[lo] {
+-                        lo += 1;
+-                    }
+-                    if lo == values.len() {
++                    // One pass, four words at a time (LarpCity cb5ec2c1).
++                    let changed = constant_span(prev, values);
++                    if changed.is_empty() {
+                         add(N::RootConstantsSame, 1);
+                         return;
+                     }
+-                    let mut hi = values.len() - 1;
+-                    while hi > lo && prev[hi] == values[hi] {
+-                        hi -= 1;
+-                    }
++                    let (lo, hi) = (changed.start, changed.end - 1);
+                     let span = (hi - lo + 1) as u32;
+                     cw.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
+                     add(N::RootConstants, 1);
+@@ -7654,7 +7652,6 @@ impl State {
              table_srv_slot_cache,
              placeholder_slots,
              placeholder_epoch,
@@ -2122,7 +2181,7 @@ index 827e175..ba83c3f 100644
              bundle_cache,
              bundle_slots,
              bundle_records,
-@@ -7785,7 +7787,6 @@ impl State {
+@@ -7785,7 +7782,6 @@ impl State {
          table_srv_slot_cache.clear();
          placeholder_slots.clear();
          *placeholder_epoch = 0;
@@ -2130,7 +2189,7 @@ index 827e175..ba83c3f 100644
          bundle_cache.clear();
          *bundle_slots = SingleSlots::default();
          bundle_records.clear();
-@@ -7953,7 +7954,6 @@ impl State {
+@@ -7953,7 +7949,6 @@ impl State {
              table_srv_slot_cache: _,
              placeholder_slots: _,
              placeholder_epoch: _,
@@ -2138,7 +2197,25 @@ index 827e175..ba83c3f 100644
              bundle_cache: _,
              bundle_slots: _,
              bundle_records: _,
-@@ -9669,13 +9669,20 @@ impl State {
+@@ -8487,7 +8482,7 @@ impl State {
+     /// not be converted into a successful empty set. Flush any deferred
+     /// graphics work that used the previous complete targets first.
+     pub(crate) fn reject_targets(&mut self,list:&HostList) {
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Targets);
+         self.target_handles.clear();
+         self.depth_handle=0;
+         self.targets_set=true;
+@@ -8523,7 +8518,7 @@ impl State {
+             return;
+         }
+         // Deferred draws still reference the old render targets.
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Targets);
+         self.target_views.clear();
+         for &h in handles {
+             if h==0 {
+@@ -9669,13 +9664,20 @@ impl State {
              }
              // Structures it picks from the view heap: kept for the list, or the dispatch is
              // dropped before the host side is ready.
@@ -2161,7 +2238,7 @@ index 827e175..ba83c3f 100644
                  return false;
              }
              STORES.set(t.stores);
-@@ -10213,8 +10220,12 @@ impl State {
+@@ -10213,8 +10215,12 @@ impl State {
                          let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                          let title = plan.structure_user[k as usize]
                              .and_then(|(slot, dword)| self.structure_view_address(compute_title, slot, dword));
@@ -2176,7 +2253,7 @@ index 827e175..ba83c3f 100644
                          };
                          // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                          arrays[k as usize] = Some(array);
-@@ -10446,6 +10457,13 @@ impl State {
+@@ -10446,6 +10452,13 @@ impl State {
          if CAST_USE.with_borrow(|c| c.both) {
              crate::formatviews::both_ways(&p.name);
          }
@@ -2190,7 +2267,7 @@ index 827e175..ba83c3f 100644
          // Only here: a bind given up on above records no dispatch.
          if counting {
              inline_bind::bound(p, compute_title);
-@@ -10455,6 +10473,98 @@ impl State {
+@@ -10455,6 +10468,98 @@ impl State {
          true
      }
  
@@ -2289,7 +2366,7 @@ index 827e175..ba83c3f 100644
      /// Binds a root UAV: a raw unordered access view of the title buffer's
      /// host copy from `address` on, as a one-view table (a null view
      /// without an address, without a host copy shaders can write, or at an
-@@ -10488,11 +10598,11 @@ impl State {
+@@ -10488,11 +10593,11 @@ impl State {
              address,
              |a| Ok(self.memo.find_ref(a, 1, Asker::RootSrv)?.cloned()),
              |view| {
@@ -2305,7 +2382,7 @@ index 827e175..ba83c3f 100644
                      let offset = s.offset(a);
                      // Raw views start on 16 bytes: from the 16 bytes
                      // below, and the shader adds the rest to its offsets
-@@ -10500,10 +10610,10 @@ impl State {
+@@ -10500,10 +10605,10 @@ impl State {
                      let bias = offset & 15;
                      let len = s.left(a);
                      host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
@@ -2318,7 +2395,7 @@ index 827e175..ba83c3f 100644
              },
          ) else {
              return false;
-@@ -10521,6 +10631,12 @@ impl State {
+@@ -10521,6 +10626,12 @@ impl State {
      /// binding a known-sized view past its live bytes. Otherwise keep the
      /// ordinary root_view path and its ownership policy.
      fn root_cbv_gpu(&mut self, list: &HostList, address: u64, size: u64) -> Lookup<u64> {
@@ -2331,7 +2408,16 @@ index 827e175..ba83c3f 100644
          if self.in_upload_block(address) {
              let (_, gpu, left) = self.upload_view_left(list, address).ok_or(UploadUnavailable)?;
              let (direct, len, need) = root_cbv_span(gpu, left, left, size);
-@@ -12497,41 +12613,12 @@ impl State {
+@@ -12446,7 +12557,7 @@ impl State {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             return;
+         }
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::ImmMesh);
+         #[cfg(feature = "diagnostics")]
+         self.trace("mesh", x, 0);
+         let ran = self.prepare_for(list, true).is_some();
+@@ -12497,41 +12608,12 @@ impl State {
      /// - `1` / `all`: skip all emulated mesh passes into square depth-only shadow targets.
      /// - `far` / `smart` (or `keep=N`): keep near cascades `0..N` (default `N=2`, i.e.
      ///   character/vehicle/nearby shadows) and skip distant cascades `>= N`.
@@ -2378,7 +2464,7 @@ index 827e175..ba83c3f 100644
              return false;
          }
          if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
-@@ -12558,9 +12645,12 @@ impl State {
+@@ -12558,9 +12640,12 @@ impl State {
              0
          };
          let skip = match policy {
@@ -2394,7 +2480,22 @@ index 827e175..ba83c3f 100644
          };
          // One-time diagnostic summary so we can verify exact cascade layout in logs.
          static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-@@ -12650,10 +12740,10 @@ impl State {
+@@ -12602,12 +12687,12 @@ impl State {
+     /// the title switched descriptor heaps.
+     fn ensure_mesh_emu_heaps(&mut self, list: &HostList) {
+         if list.pass_state_left() {
+-            list.flush_mesh_emu();
++            list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::HeapSwitch);
+             self.mark_replay_needed(true);
+         }
+         self.flush_replay(list);
+         if self.host_heaps != self.heaps {
+-            list.flush_mesh_emu();
++            list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::HeapSwitch);
+             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+             let mut count = 0;
+             for heap in self.heaps.iter().filter(|&&h| h != 0)
+@@ -12650,13 +12735,17 @@ impl State {
          if stage.walks_listed {
              crate::rt::walks_bound(&stage.shader.hash);
          }
@@ -2406,8 +2507,26 @@ index 827e175..ba83c3f 100644
 +        if plan.memory && !plan.structures && crate::rt::walks_unbuilt(&stage.shader.hash).is_err() {
              return None;
          }
-         STORES.set(false);
-@@ -12721,7 +12811,7 @@ impl State {
+-        STORES.set(false);
++        if CAST_USE_DIRTY.get() {
++            CAST_USE.with_borrow_mut(CastUse::clear);
++            CAST_USE_DIRTY.set(false);
++        }
++        STORES.set(t.stores);
+         self.scratch.made.0.clear();
+         let mut inputs = ResolveOnce::new(None);
+         let list_view = if plan.lists {
+@@ -12666,6 +12755,9 @@ impl State {
+             None
+         };
+         STORES.set(true);
++        if t.stores || t.stores_images {
++            list.bump_indirect_epoch();
++        }
+         if plan.lists && list_view.is_none() {
+             return None;
+         }
+@@ -12721,7 +12813,7 @@ impl State {
                      let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                      let title = plan.structure_user[k as usize]
                          .and_then(|(s, d)| self.structure_view_address(false, s, d));
@@ -2416,7 +2535,43 @@ index 827e175..ba83c3f 100644
                          return None;
                      };
                      views.push((param, 1, gpu));
-@@ -13505,7 +13595,7 @@ impl State {
+@@ -12966,7 +13058,7 @@ impl State {
+         crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+         crate::mesh_emu::STAT_DIRECT_VERTS
+             .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::ImmMesh);
+         self.sync_mesh_emu_flush(list);
+         let l = &list.list;
+         let mut base = 0u32;
+@@ -13062,7 +13154,7 @@ impl State {
+         total: u32,
+         cap: u32,
+     ) -> bool {
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::ImmMesh);
+         self.sync_mesh_emu_flush(list);
+         let l = &list.list;
+         let mut base = 0;
+@@ -13159,7 +13251,7 @@ impl State {
+         wide: bool,
+     ) -> bool {
+         let single = safe_max == 1 && has_count == 0;
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::ImmMesh);
+         self.sync_mesh_emu_flush(list);
+         let slot = bufs.next_slot();
+         let arena_idx = bufs.next_arena();
+@@ -13484,7 +13576,7 @@ impl State {
+ 
+         // Immediate fallback for multi-command / counted / UAV-writing indirect draws.
+         crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::ImmMesh);
+         self.sync_mesh_emu_flush(list);
+ 
+ 
+@@ -13505,7 +13597,7 @@ impl State {
              let arena = bufs.arena(arena_idx);
              let hwm_reused = single_fast && list.mesh_emu_take_hwm();
              crate::mesh_emu::immediate_prep_barrier(
@@ -2425,7 +2580,7 @@ index 827e175..ba83c3f 100644
                  counter.as_ref().map(|(c, _)| &c.buffer),
                  hwm_reused.then_some(&bufs.hwm_gpu),
              );
-@@ -14480,6 +14570,14 @@ impl State {
+@@ -14480,6 +14572,14 @@ impl State {
          }
          let range = (address, size);
          let len = u64::from(size);
@@ -2440,7 +2595,7 @@ index 827e175..ba83c3f 100644
          if let Some(shadow) = crate::heapfeed::copy_holding(address, len) {
              hold_fed_once(&mut self.fed_held, list, shadow, address, len, Who::TableCbv);
              let gpu = shadow.gpu(address);
-@@ -14722,6 +14820,13 @@ impl State {
+@@ -14722,6 +14822,13 @@ impl State {
              if len == 0 || !at.is_multiple_of(4) {
                  return zeros(PromotedNull::Described);
              }
@@ -2454,7 +2609,7 @@ index 827e175..ba83c3f 100644
              let view_len = u64::from(len);
              if view_len >= need
                  && let Some(copy) = crate::heapfeed::copy_holding(at, need)
-@@ -14882,43 +14987,26 @@ impl State {
+@@ -14882,43 +14989,26 @@ impl State {
          zeros(why)
      }
  
@@ -2506,7 +2661,16 @@ index 827e175..ba83c3f 100644
      }
  
      /// The null slot a promoted table view of `kind` and `encoded_shape`
-@@ -19805,6 +19893,419 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+@@ -18350,7 +18440,7 @@ impl State {
+             setup_failed("partial indirect buffer requires emulated mesh");
+             return false;
+         }
+-        list.flush_mesh_emu();
++        list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::ImmMesh);
+         // Keep the refresh, bounds checks, capture and dispatch on the same record.
+         let water = if kind == DISPATCH && max == 1 && count.is_none() {
+             self.water_arguments(p, &records, args.span())
+@@ -19805,6 +19895,419 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
      }
  }
  
@@ -2926,7 +3090,7 @@ index 827e175..ba83c3f 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -22377,7 +22878,6 @@ mod tests {
+@@ -22377,7 +22880,6 @@ mod tests {
              s.root_uav_slots.insert((1, 2, 3), (4, None));
              s.kept_ptrs.insert(1);
              s.noted_pipelines.insert(2);
@@ -2934,7 +3098,7 @@ index 827e175..ba83c3f 100644
              s.placeholder_slots.insert((1, 2, 3, 4), PlaceholderSlot { slot: 9, bias: 0 });
              s.clear();
              s.clear();
-@@ -22400,7 +22900,7 @@ mod tests {
+@@ -22400,7 +22902,7 @@ mod tests {
              assert!(s.scratch.made.get(255).is_none() && s.scratch.values.is_empty());
              assert!(s.byte_views.is_empty() && s.list_views.is_empty() && s.own_table_cache.is_empty());
              assert!(s.root_uav_slots.is_empty() && s.kept_ptrs.is_empty() && s.noted_pipelines.is_empty());
@@ -2943,6 +3107,74 @@ index 827e175..ba83c3f 100644
          }
      }
  
+@@ -25528,3 +26030,67 @@ mod promoted_stage_cache_tests {
+         assert_eq!(sent.slot_kind(false, 5), None);
+     }
+ }
++
++/// The words of a root parameter that `new` changes against `old` (same
++/// length), from the first to the last; empty when nothing changed. D3D12
++/// keeps the constants a call leaves out, so one call covers the range even
++/// with unchanged words inside it.
++///
++/// Ported from LarpCity cb5ec2c1 ("find the changed root constants in one
++/// pass"): one pass sets a bit for every differing word, four at a time; the
++/// lowest and highest bits give the range. A stage's parameter has at most
++/// 24 words and a root signature 64 in all; longer slices are sent whole.
++#[inline]
++fn constant_span(old: &[u32], new: &[u32]) -> std::ops::Range<usize> {
++    if old.len() != new.len() || new.len() > u64::BITS as usize {
++        return 0..new.len();
++    }
++    const BLOCK: usize = 4;
++    let ((old_blocks, old_rest), (blocks, rest)) = (old.as_chunks::<BLOCK>(), new.as_chunks::<BLOCK>());
++    let (mut changed, mut at) = (0u64, 0);
++    for (a, b) in old_blocks.iter().zip(blocks) {
++        let bits = u64::from(a[0] != b[0])
++            | u64::from(a[1] != b[1]) << 1
++            | u64::from(a[2] != b[2]) << 2
++            | u64::from(a[3] != b[3]) << 3;
++        changed |= bits << at;
++        at += BLOCK;
++    }
++    for (a, b) in old_rest.iter().zip(rest) {
++        changed |= u64::from(a != b) << at;
++        at += 1;
++    }
++    if changed == 0 {
++        return 0..0;
++    }
++    changed.trailing_zeros() as usize..(u64::BITS - changed.leading_zeros()) as usize
++}
++
++#[cfg(test)]
++#[test]
++fn constant_span_exact_boundaries() {
++    for len in 1..=64 {
++        let old = vec![0; len];
++        let mut new = old.clone();
++        assert_eq!(constant_span(&old, &new), 0..0);
++        for first in 0..len {
++            for last in first..len {
++                new[first] = 1;
++                new[last] = 2;
++                assert_eq!(constant_span(&old, &new), first..last + 1);
++                new[first] = 0;
++                new[last] = 0;
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn constants_past_a_root_signature_are_sent_whole() {
++    let old = vec![0; 65];
++    let mut new = old.clone();
++    new[64] = 1;
++    assert_eq!(constant_span(&old, &new), 0..65);
++    assert_eq!(constant_span(&old[..3], &new[..4]), 0..4);
++}
 diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
 index 6d48614..384d20a 100644
 --- a/crates/larp-gpu/src/heapfeed.rs
@@ -3573,7 +3805,7 @@ index 1a632a4..ff202f4 100644
          others.next().map(|_| heap)
      }
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index f408671..d008e9c 100644
+index f408671..bed889d 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -27,6 +27,7 @@ use crate::hostmem::Pool;
@@ -3584,7 +3816,7 @@ index f408671..d008e9c 100644
  mod sweepfree;
  mod vblanks;
  mod fedscatter;
-@@ -10574,11 +10575,11 @@ struct Deferred {
+@@ -10574,12 +10575,15 @@ struct Deferred {
      mesh_emu_arena_idx: usize,
      mesh_emu_arena_cursor: u64,
      mesh_emu_hwm_uav: bool,
@@ -3598,9 +3830,158 @@ index f408671..d008e9c 100644
 -    mesh_emu_batch_mask: u64,
 +    mesh_emu_batch_mask: u128,
      mesh_emu_om_tail: crate::mesh_emu::OmChanges,
++    /// A title UAV/buffer barrier went ahead of the open batch: one global
++    /// UAV barrier is due after it ([`HostList::mesh_emu_owe_uav_barrier`]).
++    mesh_emu_uav_owed: bool,
  }
  
-@@ -18161,6 +18162,9 @@ impl Host {
+ /// Batched handle for deferring multiple buffer refreshes / owned holds under one
+@@ -10740,6 +10744,7 @@ impl Deferred {
+             mesh_emu_batch,
+             mesh_emu_batch_mask,
+             mesh_emu_om_tail,
++            mesh_emu_uav_owed,
+             ..
+         } = self;
+         after_signal.clear();
+@@ -10775,6 +10780,7 @@ impl Deferred {
+         mesh_emu_batch.clear();
+         *mesh_emu_batch_mask = 0;
+         mesh_emu_om_tail.clear();
++        *mesh_emu_uav_owed = false;
+         released
+     }
+ }
+@@ -14962,12 +14968,25 @@ impl Host {
+             // Until this submission has finished (it is counted started),
+             // whose queue runs behind the copies: the copies they go into,
+             // and the upload buffers of their own (an arena's piece is kept
+-            // by its arena until then).
++            // by its arena until then). Deduplicate and batch into at most
++            // two retirements instead of 2*N lock acquisitions.
++            let mut seen_buf = FastSet::with_capacity_and_hasher(up.len(), Default::default());
++            let mut seen_copy = FastSet::with_capacity_and_hasher(up.len(), Default::default());
++            let mut keep_bufs = Vec::new();
++            let mut keep_copies = Vec::with_capacity(up.len());
+             for send in up {
+-                if send.own_buffer() {
+-                    retire(send.upload);
++                if send.own_buffer() && seen_buf.insert(send.upload.as_raw() as usize) {
++                    keep_bufs.push(send.upload);
+                 }
+-                retire(send.copy);
++                if seen_copy.insert(std::sync::Arc::as_ptr(&send.copy) as usize) {
++                    keep_copies.push(send.copy);
++                }
++            }
++            if !keep_bufs.is_empty() {
++                retire(keep_bufs);
++            }
++            if !keep_copies.is_empty() {
++                retire(keep_copies);
+             }
+         }
+         self.readback_up_send(number, owned, coalesce);
+@@ -15581,9 +15600,10 @@ impl Host {
+         let mut holds = HOLDS.take();
+         crate::pieces::take_into(&mut copies, &mut holds);
+         if !copies.is_empty() {
+-            // Sparse updates may unmap tiles. Publish any earlier tiled
+-            // writes before such a mapping can ask to wait for them.
+-            if batch.needs_tiles_wait {
++            // Publish any open copy list (both tiled copies that must precede
++            // unmaps and non-tiled heap copies that should start immediately
++            // without waiting on `tiles_fence`) before `sparse::send`.
++            if batch.open.is_some() {
+                 batch.publish(self, number);
+             }
+             crate::sparse::send(self);
+@@ -15605,11 +15625,20 @@ impl Host {
+                 }
+             }
+             crate::pieces::sent(&copies);
+-            // This submission runs behind the copies. Retain every original
+-            // upload and destination, even if the planner elided its bytes.
++            // This submission runs behind the copies. Retain every distinct
++            // upload and destination resource in one batched retirement.
++            let mut seen = FastSet::with_capacity_and_hasher(copies.len().min(64), Default::default());
++            let mut keep = Vec::with_capacity(copies.len().min(64));
+             for c in copies.drain(..) {
+-                retire(c.from);
+-                retire(c.to);
++                if seen.insert(c.from.as_raw() as usize) {
++                    keep.push(c.from);
++                }
++                if seen.insert(c.to.as_raw() as usize) {
++                    keep.push(c.to);
++                }
++            }
++            if !keep.is_empty() {
++                retire(keep);
+             }
+             if !holds.is_empty() {
+                 // Keep the publication vector warm. Move its pins to one
+@@ -16109,7 +16138,15 @@ impl Host {
+             crate::barriers::append_bracket(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
+         }
+         let coalesce = coalesce.filter(|_| {
+-            crate::barriers::can_prepend_upload(&back, crate::barriers::scoped_barriers())
++            if !crate::barriers::legacy::enabled() && !back.is_empty() && crate::barriers::scoped_barriers() {
++                // Widen return barriers to (SYNC_ALL, ACCESS_COMMON) so the
++                // upload list can safely prepend into the submission's
++                // ExecuteCommandLists batch instead of forcing a standalone boundary.
++                crate::barriers::widen_upload_returns(&mut back);
++                true
++            } else {
++                crate::barriers::can_prepend_upload(&back, crate::barriers::scoped_barriers())
++            }
+         });
+         let ahead = coalesce.is_none();
+         let Some((lease, list)) = self.small_list() else {
+@@ -16139,10 +16176,11 @@ impl Host {
+                 }
+                 crate::barriers::record_textures(&list, &back);
+                 if !ahead {
+-                    // With scoped barriers, can_prepend_upload guarantees that
+-                    // all copied planes skipped the bracket. Inspect only those
+-                    // planes, never untouched mips returned by layouts().
+-                    let stages = if crate::barriers::scoped_barriers() {
++                    // For planes that skipped the bracket (already in COMMON /
++                    // COPY_DEST), emit the global copy wait. If `back` was
++                    // widened above, use SYNC_ALL so all copied planes share
++                    // full visibility across the coalesced ExecuteCommandLists.
++                    let stages = if crate::barriers::scoped_barriers() && back.is_empty() {
+                         uploads.iter().flat_map(|u| u.copies.iter().map(|&(sub, _)| {
+                             crate::barriers::upload_stages(u.host.layout_of(sub))
+                         })).fold(crate::barriers::SYNC_NONE, |a, b| a | b)
+@@ -16172,9 +16210,24 @@ impl Host {
+         }
+         keep_small(number, (lease, list), Vec::new());
+         // Until this submission has finished (it is counted started).
++        // Deduplicate and batch into two retirements.
++        let mut seen_buf = FastSet::with_capacity_and_hasher(uploads.len(), Default::default());
++        let mut seen_tex = FastSet::with_capacity_and_hasher(uploads.len(), Default::default());
++        let mut keep_bufs = Vec::with_capacity(uploads.len());
++        let mut keep_texs = Vec::with_capacity(uploads.len());
+         for u in uploads {
+-            retire(u.buffer);
+-            retire(u.host);
++            if seen_buf.insert(u.buffer.as_raw() as usize) {
++                keep_bufs.push(u.buffer);
++            }
++            if seen_tex.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
++                keep_texs.push(u.host);
++            }
++        }
++        if !keep_bufs.is_empty() {
++            retire(keep_bufs);
++        }
++        if !keep_texs.is_empty() {
++            retire(keep_texs);
+         }
+     }
+ 
+@@ -18161,6 +18214,9 @@ impl Host {
      fn execute_own(&self, list: &HostList) -> u64 {
          late_threads();
          let _releases = ReleaseScope::enter();
@@ -3610,7 +3991,25 @@ index f408671..d008e9c 100644
          let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
              return 0;
          };
-@@ -20043,16 +20047,17 @@ impl HostList {
+@@ -19972,8 +20028,7 @@ impl HostList {
+ 
+     fn prepare_close(&self) {
+         self.flush_pending_barriers();
+-        self.flush_mesh_emu();
+-        self.mesh_emu_common();
++        self.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Close);
+         crate::query::close(self);
+         self.card_budget_out();
+         // The fills held for the close (`crate::fillclose`), on the thread
+@@ -19990,6 +20045,7 @@ impl HostList {
+     }
+ 
+     fn record_close(&self) {
++        self.mesh_emu_common();
+         self.flush_pending_barriers();
+         if crate::barriers::legacy::enabled() { self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).finish(&self.list); }
+         if self.has_gpu_work() {
+@@ -20043,20 +20099,22 @@ impl HostList {
          let Some(bufs) = crate::mesh_emu::buffers() else {
              return;
          };
@@ -3630,7 +4029,22 @@ index f408671..d008e9c 100644
              d.mesh_emu_batch.len()>=crate::mesh_emu::batch_limit(), overflow,
          ) {
              let mut items = std::mem::take(&mut d.mesh_emu_batch);
-@@ -20077,6 +20082,10 @@ impl HostList {
+             let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
++            let owed = std::mem::take(&mut d.mesh_emu_uav_owed);
+             d.mesh_emu_batch_mask = 0;
+             d.mesh_emu_arena_cursor = 0;
+             drop(d);
+@@ -20065,6 +20123,9 @@ impl HostList {
+                 crate::mesh_emu::flush_batch(self, &items, &tail, reason);
+                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+             }
++            if owed {
++                crate::mesh_emu::pay_owed_uav_barrier(&self.list);
++            }
+             items.clear();
+             tail.clear();
+             d = self.deferred();
+@@ -20077,6 +20138,10 @@ impl HostList {
              d.mesh_emu_arena_idx = bufs.next_arena();
              d.mesh_emu_arena_cursor = 0;
          }
@@ -3641,7 +4055,65 @@ index f408671..d008e9c 100644
          let arena = bufs.arena(d.mesh_emu_arena_idx);
          item.arena_index = d.mesh_emu_arena_idx;
          item.output_va = arena.output_va + d.mesh_emu_arena_cursor;
-@@ -20134,7 +20143,7 @@ impl HostList {
+@@ -20099,25 +20164,56 @@ impl HostList {
+         self.mesh_emu_flush_gen.load(Ordering::Relaxed)
+     }
+ 
++    /// A title barrier made only of UAV barriers and buffer/no-op
++    /// transitions is about to be recorded while emulated mesh draws are
++    /// pending ([`crate::mesh_emu::hoist_uav_barriers_enabled`]): if a batch
++    /// is open it keeps going and owes one global UAV barrier after its draws
++    /// (`true`); otherwise the caller flushes as before (`false`).
++    pub(crate) fn mesh_emu_owe_uav_barrier(&self) -> bool {
++        if !self.mesh_emu_holding.load(Ordering::Relaxed) {
++            return false;
++        }
++        let mut d = self.deferred();
++        if d.mesh_emu_batch.is_empty() {
++            return false;
++        }
++        d.mesh_emu_uav_owed = true;
++        crate::mesh_emu::count_hoisted_barrier();
++        true
++    }
++
+     /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
+     pub(crate) fn flush_mesh_emu(&self) {
++        self.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Other);
++    }
++
++    /// [`HostList::flush_mesh_emu`], counting what forced the flush
++    /// (`mesh ordering causes/frame`).
++    pub(crate) fn flush_mesh_emu_for(&self, cause: crate::mesh_emu::OrderCause) {
+         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+             return;
+         }
+-        let (mut items, mut tail) = {
++        let (mut items, mut tail, owed) = {
+             let mut d = self.deferred();
+             d.mesh_emu_batch_mask = 0;
+             d.mesh_emu_arena_cursor = 0;
+             (
+                 std::mem::take(&mut d.mesh_emu_batch),
+                 std::mem::take(&mut d.mesh_emu_om_tail),
++                std::mem::take(&mut d.mesh_emu_uav_owed),
+             )
+         };
+         if !items.is_empty() || !tail.is_empty() {
+             self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
++            if !items.is_empty() {
++                crate::mesh_emu::count_order_cause(cause);
++            }
+             crate::mesh_emu::flush_batch(self, &items, &tail, crate::mesh_emu::FlushReason::Ordering);
+             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+         }
++        if owed {
++            crate::mesh_emu::pay_owed_uav_barrier(&self.list);
++        }
+         items.clear();
+         tail.clear();
+         let mut d = self.deferred();
+@@ -20134,7 +20230,7 @@ impl HostList {
      }
  
      // One deferred-state lock per batch. mesh_emu_push flushes before reusing a slot.
@@ -3650,7 +4122,7 @@ index f408671..d008e9c 100644
          self.mesh_emu_used.store(true, Ordering::Relaxed);
          let arena_bit = 1u8 << arena_idx;
          let mut d = self.deferred();
-@@ -20182,7 +20191,7 @@ impl HostList {
+@@ -20182,7 +20278,7 @@ impl HostList {
      /// buffer on this list (`COMMON` on first use, else `INDIRECT_ARGUMENT`)
      /// and marks it as `INDIRECT_ARGUMENT`.
      pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
@@ -3659,7 +4131,7 @@ index f408671..d008e9c 100644
          let mut d = self.deferred();
          if (d.mesh_emu_ind_arg & bit) != 0 {
              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-@@ -20196,7 +20205,7 @@ impl HostList {
+@@ -20196,7 +20292,7 @@ impl HostList {
      /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
      /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
      pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
@@ -3668,7 +4140,7 @@ index f408671..d008e9c 100644
          let mut d = self.deferred();
          if (d.mesh_emu_map_srv & bit) != 0 {
              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-@@ -20210,7 +20219,7 @@ impl HostList {
+@@ -20210,7 +20306,7 @@ impl HostList {
      /// buffer on this list (`COMMON` on first use, else `INDEX_BUFFER | INDIRECT_ARGUMENT`)
      /// and marks it as `INDEX_BUFFER | INDIRECT_ARGUMENT`.
      pub(crate) fn mesh_emu_take_compact(&self, idx: usize) -> D3D12_RESOURCE_STATES {
@@ -3677,7 +4149,7 @@ index f408671..d008e9c 100644
          let mut d = self.deferred();
          if (d.mesh_emu_compact_read & bit) != 0 {
              D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-@@ -20290,7 +20299,7 @@ impl HostList {
+@@ -20290,7 +20386,7 @@ impl HostList {
          let mut used = ind_mask | map_mask | compact_mask;
          while used != 0 {
              let i = used.trailing_zeros() as usize;
@@ -3686,6 +4158,30 @@ index f408671..d008e9c 100644
              used &= !bit;
              if i >= bufs.slot_count() { break; }
              let slot = bufs.slot(i);
+@@ -20962,6 +21058,9 @@ impl HostList {
+         if from == to {
+             return;
+         }
++        // Flush any open emulated mesh batch before transitioning a host-owned
++        // texture so earlier batched draws execute in the prior texture state.
++        self.flush_mesh_emu();
+         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+         self.note_gpu_barrier_work();
+         // SAFETY: an open list and a live texture.
+diff --git a/crates/larp-gpu/src/host/copy_stream.rs b/crates/larp-gpu/src/host/copy_stream.rs
+index 47dcbf5..66471fa 100644
+--- a/crates/larp-gpu/src/host/copy_stream.rs
++++ b/crates/larp-gpu/src/host/copy_stream.rs
+@@ -93,8 +93,7 @@ fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+ }
+ 
+ fn unordered_disjoint(n: usize, upload: &impl Fn(usize) -> Upload) -> Option<Vec<CopySpan>> {
+-    if n > 64 { return None; }
+-    let mut ranges = smallvec::SmallVec::<[(usize, u64, usize, u64); 64]>::new();
++    let mut ranges = smallvec::SmallVec::<[(usize, u64, usize, u64); 64]>::with_capacity(n);
+     for i in 0..n {
+         let c = upload(i);
+         let end = c.at.checked_add(c.len)?;
 diff --git a/crates/larp-gpu/src/host/fedscatter.rs b/crates/larp-gpu/src/host/fedscatter.rs
 index cea62c5..a1c6976 100644
 --- a/crates/larp-gpu/src/host/fedscatter.rs
@@ -3947,10 +4443,175 @@ index d7609c6..28358ef 100644
  pub mod framewarp;
  mod hudless;
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
-index d5f4124..38d4d1b 100644
+index d5f4124..146df4a 100644
 --- a/crates/larp-gpu/src/list.rs
 +++ b/crates/larp-gpu/src/list.rs
-@@ -2908,6 +2908,249 @@ extern "system" fn clear_dsv(
+@@ -217,7 +217,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
+     // SAFETY: the sole recorder owns this list. for_external has waited
+     // for any earlier translated chunks to finish.
+     let back = unsafe { recording(this) };
+-    if let Some(list) = back.host.as_ref() { list.flush_mesh_emu(); }
++    if let Some(list) = back.host.as_ref() { list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::WithState); }
+     with_back_state(back, f);
+ }
+ 
+@@ -285,7 +285,14 @@ fn recording_host_no_flush<'a>(this: This) -> Option<&'a crate::host::HostList>
+ #[inline]
+ fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
+     let host = recording_host_no_flush(this)?;
+-    host.flush_mesh_emu();
++    host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Command);
++    Some(host)
++}
++
++#[inline]
++fn recording_host_for<'a>(this: This, cause: crate::mesh_emu::OrderCause) -> Option<&'a crate::host::HostList> {
++    let host = recording_host_no_flush(this)?;
++    host.flush_mesh_emu_for(cause);
+     Some(host)
+ }
+ 
+@@ -362,7 +369,7 @@ pub(crate) fn with_recording<R>(
+     // SAFETY: one of our lists, by its table; exclusively recorded on this thread.
+     let list = unsafe { recording(this) };
+     let host = list.host.as_ref()?;
+-    host.flush_mesh_emu();
++    host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::WithState);
+     host.note_gpu_work();
+     host.bump_indirect_epoch();
+     Some(f(host, &mut list.state))
+@@ -733,7 +740,7 @@ fn cut(this: This, wait: ValueWait) {
+     let Some(current) = list.host.as_ref() else {
+         return;
+     };
+-    current.flush_mesh_emu();
++    current.flush_mesh_emu_for(crate::mesh_emu::OrderCause::CutWrite);
+     list.state.settle_before_close(current);
+     if current.untouched() {
+         list.gate.push(wait);
+@@ -824,7 +831,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+     let Some(current) = list.host.as_ref() else {
+         return;
+     };
+-    current.flush_mesh_emu();
++    current.flush_mesh_emu_for(crate::mesh_emu::OrderCause::CutWrite);
+     list.state.settle_before_close(current);
+     if list.gate.is_empty()
+         && current.untouched()
+@@ -1218,7 +1225,7 @@ extern "system" fn close(this: This) -> HRESULT {
+         // SAFETY: the title passes one of our lists; closed on its recording thread.
+         let list = unsafe { recording(this) };
+         if let Some(host) = list.host.as_ref() {
+-            host.flush_mesh_emu();
++            host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Close);
+             list.state.settle_before_close(host);
+             host.close_title();
+             list.closed = true;
+@@ -1317,6 +1324,7 @@ fn close_segment(this: This) {
+     // SAFETY: the one translator of the carrier, at a recording's end.
+     let list = unsafe { recording(this) };
+     if let Some(host) = list.host.as_ref() {
++        host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Close);
+         list.state.settle_before_close(host);
+         debug_assert_eq!(list.state.heap_pass_owed, 0);
+         host.end_segment();
+@@ -1331,6 +1339,7 @@ fn close_tail(this: This) {
+     // SAFETY: the one translator of the recording, at its end.
+     let list = unsafe { recording(this) };
+     if let Some(host) = list.host.as_ref() {
++        host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Close);
+         list.state.settle_before_close(host);
+         host.close_tail(list.whole());
+         list.closed = true;
+@@ -1506,12 +1515,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) ->
+     thread_local! {
+         static LEGACY: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
+     }
+-    if let Some(list) = recording_host(this)
++    if let Some(list) = recording_host_no_flush(this)
+         && !barriers.is_null()
+         && count != 0
+     {
+         // SAFETY: the title passes `count` barriers.
+         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
++        // Pure UAV / buffer barriers may go ahead of a read-only mesh batch
++        // (opt-in); everything else orders after the deferred draws. An
++        // empty call records nothing and leaves the batch open.
++        const BEGIN_ONLY: u32 = 1;
++        let hoisted = crate::mesh_emu::hoist_uav_barriers_enabled()
++            && barriers.iter().all(|b| crate::mesh_emu::barrier_hoistable(
++                b.kind, b.flags & BEGIN_ONLY != 0, crate::resource::host_side(b.first).is_some()))
++            && list.mesh_emu_owe_uav_barrier();
++        if !hoisted {
++            list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Barrier);
++        }
+         LEGACY.with_borrow_mut(|host| {
+             host.clear();
+             host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
+@@ -1761,7 +1781,7 @@ extern "system" fn copy_buffer_region(
+     len: u64,
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+-    if let Some(list) = recording_host(this)
++    if let Some(list) = recording_host_for(this, crate::mesh_emu::OrderCause::Copy)
+         && let Some(to) = buffer_range(dst, dst_offset, len)
+         && let Some(from) = buffer_range(src, src_offset, len)
+         && !crate::rt::size_copied(list, to as usize, from as usize, len)
+@@ -1868,7 +1888,7 @@ fn compat_texture_copy_native_geometry_and_bounds() {
+ 
+ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+     let _zone = larp_tracy::zone_fine!("list: copy resource");
+-    let Some(list) = recording_host(this) else {
++    let Some(list) = recording_host_for(this, crate::mesh_emu::OrderCause::Copy) else {
+         return;
+     };
+     if let (Some((to,_)), Some((from,_))) = (
+@@ -2005,7 +2025,7 @@ pub(super) fn copy_texture_region_snapshot(
+     use windows::core::Interface;
+     const FOOTPRINT: u32 = COPY_FOOTPRINT;
+     // SAFETY: the title passes both locations (null is tolerated).
+-    let (Some(list), Some(&dst), Some(&src)) = (recording_host(this), unsafe { dst.as_ref() }, unsafe {
++    let (Some(list), Some(&dst), Some(&src)) = (recording_host_for(this, crate::mesh_emu::OrderCause::Copy), unsafe { dst.as_ref() }, unsafe {
+         src.as_ref()
+     }) else {
+         return;
+@@ -2423,7 +2443,7 @@ pub(crate) fn copy_into_block(
+     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+ ) -> bool {
+     use windows::Win32::Graphics::Direct3D12::*;
+-    let (Some(list), Some(copy)) = (recording_host(this), crate::resource::host_copy(resource)) else {
++    let (Some(list), Some(copy)) = (recording_host_for(this, crate::mesh_emu::OrderCause::Copy), crate::resource::host_copy(resource)) else {
+         return false;
+     };
+     let texture = &copy.texture;
+@@ -2675,7 +2695,7 @@ extern "system" fn resolve(
+     format: u32,
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: resolve");
+-    if let Some(list) = recording_host(this)
++    if let Some(list) = recording_host_for(this, crate::mesh_emu::OrderCause::Copy)
+         && let (Some(to), Some(from)) = (
+             crate::resource::host_copy(dst),
+             crate::resource::host_copy(src),
+@@ -2785,7 +2805,7 @@ extern "system" fn clear_rtv(
+     rects: *const Rect,
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: clear");
+-    let (Some(list), Some(record)) = (recording_host(this), crate::descriptor::rtv_record(handle))
++    let (Some(list), Some(record)) = (recording_host_for(this, crate::mesh_emu::OrderCause::Clear), crate::descriptor::rtv_record(handle))
+     else {
+         return;
+     };
+@@ -2851,7 +2871,7 @@ extern "system" fn clear_dsv(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: clear");
+     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+-    let (Some(list), Some(record)) = (recording_host(this), crate::descriptor::dsv_record(handle))
++    let (Some(list), Some(record)) = (recording_host_for(this, crate::mesh_emu::OrderCause::Clear), crate::descriptor::dsv_record(handle))
+     else {
+         return;
+     };
+@@ -2908,13 +2928,256 @@ extern "system" fn clear_dsv(
          list.list
              .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
      };
@@ -4200,8 +4861,147 @@ index d5f4124..38d4d1b 100644
  }
  
  /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
+ /// are title memory, copied at submission like buffer copies (if mapped).
+ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+     let _zone = larp_tracy::zone_fine!("list: copy memory");
+-    if let Some(list) = recording_host(this)
++    if let Some(list) = recording_host_for(this, crate::mesh_emu::OrderCause::Copy)
+         && dst != 0
+         && src != 0
+         && !copy_owned(list, dst, src, len)
+@@ -3043,7 +3306,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+     // Non-occlusion query::begin only counts the call and returns. Keep
+     // occlusion ordering unchanged. Adapted from meoxjdn (#303).
+     if kind == crate::query::OCCLUSION {
+-        if let Some(host) = recording_host(this) {
++        if let Some(host) = recording_host_for(this, crate::mesh_emu::OrderCause::Query) {
+             host.note_gpu_work();
+             crate::query::begin(host, heap, kind, index);
+         }
+@@ -3057,7 +3320,7 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+     // Non-occlusion query::end only counts the call and returns. Keep
+     // occlusion ordering unchanged. Adapted from meoxjdn (#303).
+     if kind == crate::query::OCCLUSION {
+-        if let Some(host) = recording_host(this) {
++        if let Some(host) = recording_host_for(this, crate::mesh_emu::OrderCause::Query) {
+             host.note_gpu_work();
+             crate::query::end(host, heap, kind, index);
+         }
+@@ -3167,7 +3430,12 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
+         let list = unsafe { recording(this) };
+         list.syncs = list.syncs.wrapping_add(1);
+     }
+-    if let Some(list) = recording_host(this) {
++    if let Some(list) = recording_host_no_flush(this) {
++        let hoisted = crate::mesh_emu::hoist_uav_barriers_enabled()
++            && list.mesh_emu_owe_uav_barrier();
++        if !hoisted {
++            list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Sync);
++        }
+         #[cfg(feature = "diagnostics")]
+         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
+         crate::barriers::sync_wait(list);
+@@ -3643,7 +3911,7 @@ fn execute_indirect_back(
+         if let Some(back) = back {
+             with_back_state(back, |list, s| {
+                 if kind != 10 {
+-                    list.flush_mesh_emu();
++                    list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::WithState);
+                 }
+                 ran = match records {
+                     Some(r) => s.execute_indirect(list, spec, r, rr_frame),
+@@ -3918,7 +4186,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+     }
+     if count > 0
+-        && let Some(list) = recording_host(this)
++        && let Some(list) = recording_host_no_flush(this)
+     {
+         let _orders = crate::barriers::title_groups(list, count, groups);
+         #[cfg(feature = "diagnostics")]
+@@ -4223,15 +4491,15 @@ mod host_flush_path_tests {
+         assert!(!no_flush.contains("flush_mesh_emu"));
+         let flushed = slice_between(source, "fn recording_host<'a>(this: This)", "/// Queue diagnostics can overlap");
+         assert!(flushed.contains("recording_host_no_flush(this)?"));
+-        assert!(flushed.contains("host.flush_mesh_emu();"));
++        assert!(flushed.contains("host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Command);"));
+ 
+         let begin = slice_between(source, "extern \"system\" fn begin_query(", "/// `EndQuery");
+         assert!(begin.contains("if kind == crate::query::OCCLUSION"));
+-        assert!(begin.contains("recording_host(this)"));
++        assert!(begin.contains("recording_host_for(this, crate::mesh_emu::OrderCause::Query)"));
+         assert!(begin.contains("recording_host_no_flush(this)"));
+         let end = slice_between(source, "extern \"system\" fn end_query(", "/// `ResolveQueryData");
+         assert!(end.contains("if kind == crate::query::OCCLUSION"));
+-        assert!(end.contains("recording_host(this)"));
++        assert!(end.contains("recording_host_for(this, crate::mesh_emu::OrderCause::Query)"));
+         assert!(end.contains("recording_host_no_flush(this)"));
+         let resolve = slice_between(source, "extern \"system\" fn resolve_queries(", "/// IUnknown 3, object 4");
+         assert!(resolve.contains("recording_host_no_flush(this)"));
+@@ -4247,13 +4515,17 @@ mod host_flush_path_tests {
+ 
+         // Ordering-critical paths still flush.
+         let cut = slice_between(source, "fn cut(this: This, wait: ValueWait)", "if current.untouched()");
+-        assert!(cut.contains("current.flush_mesh_emu();"));
++        assert!(cut.contains("current.flush_mesh_emu_for(crate::mesh_emu::OrderCause::CutWrite);"));
+         let end_at_write = slice_between(source, "fn end_at_write(this: This, address: u64", "if list.gate.is_empty()");
+-        assert!(end_at_write.contains("current.flush_mesh_emu();"));
++        assert!(end_at_write.contains("current.flush_mesh_emu_for(crate::mesh_emu::OrderCause::CutWrite);"));
+         let with_state = slice_between(source, "pub(crate) fn with_state(", "with_back_state(back, f);");
+-        assert!(with_state.contains("list.flush_mesh_emu();"));
++        assert!(with_state.contains("list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::WithState);"));
+         let barrier = slice_between(source, "extern \"system\" fn barrier(", "LEGACY.with_borrow_mut");
+-        assert!(barrier.contains("recording_host(this)"));
++        // Barriers flush unless every entry is a hoistable UAV/buffer barrier.
++        assert!(barrier.contains("recording_host_no_flush(this)"));
++        assert!(barrier.contains("list.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Barrier);"));
++        assert!(barrier.contains("crate::mesh_emu::hoist_uav_barriers_enabled()"));
++        assert!(barrier.contains("list.mesh_emu_owe_uav_barrier()"));
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index c4d0dbb..30c5709 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -5290,7 +5290,7 @@ fn translate_run<'a>(
+                     word(w, 4) as u32,
+                 );
+                 super::with_back_state(back, |host, s| {
+-                    host.flush_mesh_emu();
++                    host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Draw);
+                     s.draw_indexed(host, indices, instances, first, base, first_instance)
+                 });
+             }
+@@ -5304,7 +5304,7 @@ fn translate_run<'a>(
+                     word(w, 3) as u32,
+                 );
+                 super::with_back_state(back, |host, s| {
+-                    host.flush_mesh_emu();
++                    host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Draw);
+                     s.draw(host, vertices, instances, first, first_instance)
+                 });
+             }
+@@ -5312,7 +5312,7 @@ fn translate_run<'a>(
+                 let _zone = larp_tracy::zone_fine!("list: dispatch");
+                 counts.dispatches += 1;
+                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
+-                super::with_back_state(back, |host, s| { host.flush_mesh_emu(); s.dispatch(host, x, y, z, false, word(w, 3)) });
++                super::with_back_state(back, |host, s| { host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Dispatch); s.dispatch(host, x, y, z, false, word(w, 3)) });
+             }
+             plain_op::DISPATCH_X => {
+                 let _zone = larp_tracy::zone_fine!("list: dispatch");
+@@ -5326,7 +5326,7 @@ fn translate_run<'a>(
+                 #[cfg(feature = "diagnostics")]
+                 super::note_dispatch_x_flags(flags);
+                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
+-                super::with_back_state(back, |host, s| { host.flush_mesh_emu(); s.dispatch(host, x, y, z, threads, word(w, 4)) });
++                super::with_back_state(back, |host, s| { host.flush_mesh_emu_for(crate::mesh_emu::OrderCause::Dispatch); s.dispatch(host, x, y, z, threads, word(w, 4)) });
+             }
+             plain_op::DISPATCH_MESH => {
+                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
-index 8879b8a..d98779e 100644
+index 8879b8a..b3539fa 100644
 --- a/crates/larp-gpu/src/mesh_emu.rs
 +++ b/crates/larp-gpu/src/mesh_emu.rs
 @@ -38,6 +38,8 @@ static STAT_GLOBAL_BARRIERS: AtomicU64 = AtomicU64::new(0);
@@ -4213,7 +5013,96 @@ index 8879b8a..d98779e 100644
  static STAT_EXTRA_ROOT_ELIDED: AtomicU64 = AtomicU64::new(0);
  static STAT_ARENA_OVERFLOW: AtomicU64 = AtomicU64::new(0);
  static STAT_SLOT_REUSE_FLUSH: AtomicU64 = AtomicU64::new(0);
-@@ -114,6 +116,8 @@ pub(crate) fn report(frames: f64) {
+@@ -83,6 +85,88 @@ fn count_flush_reason(reason:FlushReason){
+     };
+     counter.fetch_add(1,Ordering::Relaxed);
+ }
++
++/// What forced a non-capacity ([`FlushReason::Ordering`]) flush of a
++/// non-empty batch: diagnostics only, it never changes what is recorded.
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub(crate) enum OrderCause {
++    Other, Draw, Dispatch, Barrier, Targets, Command, Close,
++    Query, Copy, Clear, Sync, ImmMesh, HeapSwitch, CutWrite, WithState,
++}
++const ORDER_CAUSES: usize = 15;
++static STAT_ORDER_CAUSE: [AtomicU64; ORDER_CAUSES] = [const { AtomicU64::new(0) }; ORDER_CAUSES];
++static STAT_HOISTED_BARRIERS: AtomicU64 = AtomicU64::new(0);
++static STAT_OWED_BARRIERS: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn count_order_cause(cause: OrderCause) {
++    STAT_ORDER_CAUSE[cause as usize].fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn count_hoisted_barrier() {
++    STAT_HOISTED_BARRIERS.fetch_add(1, Ordering::Relaxed);
++}
++
++/// `LARP_MESH_HOIST_UAV_BARRIERS=1` (runtime-only, default off): a title
++/// barrier made only of UAV barriers and buffer/no-op transitions is
++/// recorded at once, ahead of the open batch, instead of flushing it; the
++/// batch then owes one global UAV barrier after its draws ([`pay_owed_uav_barrier`]).
++///
++/// Sound because every batched item is `batch_safe` (`pipeline/host.rs`
++/// `Stage::mesh_batch_safe`: no stores, no UAVs in any stage), so moving the
++/// barrier earlier only adds ordering for the batch's reads, and the owed
++/// barrier restores "batch before anything after the title barrier".
++pub(crate) fn hoist_uav_barriers_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_MESH_HOIST_UAV_BARRIERS").is_some_and(|v| v == "1"))
++}
++
++/// Whether one title legacy barrier may go ahead of an open batch: a UAV
++/// barrier (kind 2), the ignored first half of a split transition, or a
++/// transition of something with no host texture (a buffer: recorded as a
++/// global UAV barrier, or nothing). Texture transitions and aliasing
++/// barriers change layouts/memory the batch may sample: never hoisted.
++pub(crate) fn barrier_hoistable(kind: u32, begin_only: bool, host_texture: bool) -> bool {
++    match kind {
++        2 => true,
++        0 => begin_only || !host_texture,
++        _ => false,
++    }
++}
++
++/// The barrier a batch owes after a hoisted title barrier ([`hoist_uav_barriers_enabled`]).
++pub(crate) fn pay_owed_uav_barrier(list: &ID3D12GraphicsCommandList) {
++    uav_barrier_all(list);
++    STAT_OWED_BARRIERS.fetch_add(1, Ordering::Relaxed);
++}
++
++#[test]
++fn only_uav_and_buffer_barriers_are_hoistable() {
++    // UAV barriers, on any resource.
++    assert!(barrier_hoistable(2, false, true));
++    assert!(barrier_hoistable(2, false, false));
++    // Transitions: only buffers / unknown resources and begin-only halves.
++    assert!(barrier_hoistable(0, false, false));
++    assert!(barrier_hoistable(0, true, true));
++    assert!(!barrier_hoistable(0, false, true));
++    // Aliasing and anything unknown keep flushing.
++    assert!(!barrier_hoistable(1, false, false));
++    assert!(!barrier_hoistable(1, true, true));
++    assert!(!barrier_hoistable(3, false, false));
++}
++
++#[test]
++fn order_causes_have_distinct_counters() {
++    let all = [
++        OrderCause::Other, OrderCause::Draw, OrderCause::Dispatch, OrderCause::Barrier,
++        OrderCause::Targets, OrderCause::Command, OrderCause::Close,
++        OrderCause::Query, OrderCause::Copy, OrderCause::Clear, OrderCause::Sync,
++        OrderCause::ImmMesh, OrderCause::HeapSwitch, OrderCause::CutWrite, OrderCause::WithState,
++    ];
++    assert_eq!(all.len(), ORDER_CAUSES);
++    for (i, c) in all.iter().enumerate() {
++        assert_eq!(*c as usize, i);
++    }
++}
+ static STAT_SHARED_SPLIT_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+ static STAT_HWM_SAMPLES:AtomicU64=AtomicU64::new(0);
+ static STAT_HWM_NEW_MAXIMA:AtomicU64=AtomicU64::new(0);
+@@ -114,6 +198,8 @@ pub(crate) fn report(frames: f64) {
      let imm_scoped = STAT_IMM_SCOPED_BARRIERS.swap(0, Ordering::Relaxed);
      let imm_global = STAT_IMM_GLOBAL_BARRIERS.swap(0, Ordering::Relaxed);
      let prep_root = STAT_PREP_ROOT_ELIDED.swap(0, Ordering::Relaxed);
@@ -4222,7 +5111,7 @@ index 8879b8a..d98779e 100644
      let extra_root = STAT_EXTRA_ROOT_ELIDED.swap(0, Ordering::Relaxed);
      let arena_ovf = STAT_ARENA_OVERFLOW.swap(0, Ordering::Relaxed);
      let slot_reuse = STAT_SLOT_REUSE_FLUSH.swap(0,Ordering::Relaxed);
-@@ -129,6 +133,7 @@ pub(crate) fn report(frames: f64) {
+@@ -129,6 +215,7 @@ pub(crate) fn report(frames: f64) {
          return;
      }
      let active = (NEXT_EMU_ID.load(Ordering::Relaxed) as usize).min(MAX_EMU_PIPELINES);
@@ -4230,7 +5119,7 @@ index 8879b8a..d98779e 100644
      let mut hwm_seen = 0u32;
      let mut hwm_wide = 0u32;
      let mut hwm_max = 0u32;
-@@ -142,7 +147,7 @@ pub(crate) fn report(frames: f64) {
+@@ -142,7 +229,7 @@ pub(crate) fn report(frames: f64) {
      }
      let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
      tracing::info!(
@@ -4239,7 +5128,7 @@ index 8879b8a..d98779e 100644
          (db + di) as f64 / frames,
          db as f64 / frames,
          di as f64 / frames,
-@@ -169,6 +174,8 @@ pub(crate) fn report(frames: f64) {
+@@ -169,6 +256,8 @@ pub(crate) fn report(frames: f64) {
          imm_scoped as f64 / frames,
          imm_global as f64 / frames,
          prep_root as f64 / frames,
@@ -4248,7 +5137,30 @@ index 8879b8a..d98779e 100644
          extra_root as f64 / frames,
          shared_split as f64 / frames,
      );
-@@ -188,8 +195,9 @@ use windows::core::s;
+@@ -176,6 +265,22 @@ pub(crate) fn report(frames: f64) {
+         tracing::info!("mesh flush reasons/frame: slot_reuse={:.2}, item_limit={:.2}, arena_full={:.2}, ordering={:.2}",
+             slot_reuse as f64/frames,item_limit as f64/frames,arena_ovf as f64/frames,ordering_flush as f64/frames);
+     }
++    let causes: [u64; ORDER_CAUSES] = std::array::from_fn(|i| STAT_ORDER_CAUSE[i].swap(0, Ordering::Relaxed));
++    let hoisted = STAT_HOISTED_BARRIERS.swap(0, Ordering::Relaxed);
++    let owed = STAT_OWED_BARRIERS.swap(0, Ordering::Relaxed);
++    if causes.iter().sum::<u64>() + hoisted + owed != 0 {
++        let f = |v: u64| v as f64 / frames;
++        tracing::info!("mesh ordering causes/frame: draw={:.2}, dispatch={:.2}, barrier={:.2}, targets={:.2}, command={:.2}, close={:.2}, other={:.2} | detail: query={:.2}, copy={:.2}, clear={:.2}, sync={:.2}, imm_mesh={:.2}, heap_sw={:.2}, cut_wr={:.2}, with_st={:.2}, hoisted={:.2}, owed={:.2}",
++            f(causes[OrderCause::Draw as usize]), f(causes[OrderCause::Dispatch as usize]),
++            f(causes[OrderCause::Barrier as usize]), f(causes[OrderCause::Targets as usize]),
++            f(causes[OrderCause::Command as usize]), f(causes[OrderCause::Close as usize]),
++            f(causes[OrderCause::Other as usize]),
++            f(causes[OrderCause::Query as usize]), f(causes[OrderCause::Copy as usize]),
++            f(causes[OrderCause::Clear as usize]), f(causes[OrderCause::Sync as usize]),
++            f(causes[OrderCause::ImmMesh as usize]), f(causes[OrderCause::HeapSwitch as usize]),
++            f(causes[OrderCause::CutWrite as usize]), f(causes[OrderCause::WithState as usize]),
++            f(hoisted), f(owed));
++    }
+     // A historical peak over today's budget is evidence of a capacity
+     // concern, not proof that this frame actually clipped geometry.
+     tracing::info!("mesh HWM/frame: feedback_samples={:.2}, feedback_new_maxima={:.0}, budget_peak_over_cap={:.2}, peak_gap_groups={}, fast_hwm_fallback={:.2}",
+@@ -188,8 +293,9 @@ use windows::core::s;
  
  use crate::host::{Host, host};
  
@@ -4260,7 +5172,7 @@ index 8879b8a..d98779e 100644
  
  /// Maximum number of mesh groups tracked in `slot_map` per indirect batch.
  pub(crate) const MAX_GROUP_CAP: u32 = 4096;
-@@ -275,6 +283,71 @@ pub(crate) fn prep_feedback_floor(id:u32)->u32 {
+@@ -275,6 +381,71 @@ pub(crate) fn prep_feedback_floor(id:u32)->u32 {
  
  pub(crate) const PREP_FAST_DWORDS:u32=6;
  
@@ -4332,7 +5244,7 @@ index 8879b8a..d98779e 100644
  // Completed samples repeat most of the same maxima. A relaxed load
  // avoids a needless cache-line-writing RMW; the atomic max still guards
  // a race in the uncommon growing case.
-@@ -284,6 +357,35 @@ fn merge_hwm_sample(entry:&AtomicU32,value:u32)->bool {
+@@ -284,6 +455,35 @@ fn merge_hwm_sample(entry:&AtomicU32,value:u32)->bool {
          && entry.fetch_max(value,Ordering::Relaxed)<value
  }
  
@@ -4368,7 +5280,7 @@ index 8879b8a..d98779e 100644
  fn observed_peak_gap(id:u32,adaptive:bool,hwm:u32,cap:u32)->u32 {
      if adaptive&&id>0&&id<HWM_UNTRACKED&&(1..=65535).contains(&hwm) {
          hwm.saturating_sub(cap)
-@@ -397,6 +499,7 @@ pub(crate) struct Buffers {
+@@ -397,6 +597,7 @@ pub(crate) struct Buffers {
      pub(crate) prep_pso: ID3D12PipelineState,
      pub(crate) prep_fast_root: ID3D12RootSignature,
      pub(crate) prep_fast_pso: ID3D12PipelineState,
@@ -4376,7 +5288,7 @@ index 8879b8a..d98779e 100644
      prep_compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
      compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
      pub(crate) ordered_index: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
-@@ -564,10 +667,11 @@ pub(crate) fn adaptive_indirect_budget(
+@@ -564,10 +765,11 @@ pub(crate) fn adaptive_indirect_budget(
          // still giving generous initial headroom before the first GPU readback.
          (2 << 20).min(max_output_bytes)
      } else {
@@ -4391,7 +5303,37 @@ index 8879b8a..d98779e 100644
          let raw = u64::from(headroom).saturating_mul(gb);
          raw.next_multiple_of(64 << 10).clamp((128 << 10).min(max_output_bytes), max_output_bytes)
      };
-@@ -1128,13 +1232,12 @@ fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw
+@@ -1039,6 +1241,29 @@ pub(crate) fn batch_enabled() -> bool {
+     *ON.get_or_init(|| batch_enabled_for(std::env::var("LARP_MESH_EMU_BATCH").ok().as_deref()))
+ }
+ 
++/// Returns whether pixel-shader-only descriptor-table UAV writers (`stores_images`
++/// / `stores && !stores_by_address && root_uavs.is_empty()`, e.g. sparse virtual-texture
++/// mip residency feedback in G-buffer materials) may enter 3-phase mesh batching while
++/// keeping mesh compute stages strictly read-only. Default ON; override with
++/// `LARP_MESH_PS_UAV_BATCH=0|1`.
++pub(crate) fn ps_uav_batch_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| ps_uav_batch_enabled_for(std::env::var("LARP_MESH_PS_UAV_BATCH").ok().as_deref()))
++}
++
++fn ps_uav_batch_enabled_for(value: Option<&str>) -> bool {
++    !matches!(value.map(str::trim), Some("0" | "false" | "off"))
++}
++
++#[test]
++fn ps_uav_batch_defaults_on_and_honors_disable() {
++    assert!(ps_uav_batch_enabled_for(None));
++    assert!(ps_uav_batch_enabled_for(Some("1")));
++    assert!(!ps_uav_batch_enabled_for(Some("0")));
++    assert!(!ps_uav_batch_enabled_for(Some("off")));
++    assert!(!ps_uav_batch_enabled_for(Some("false")));
++}
++
+ /// Returns whether GPU primitive stream compaction (`COMPACT` -> `DrawIndexedInstanced`)
+ /// is enabled (default: off on Volta because its 2 extra barriers add WFI drain latency;
+ /// set `LARP_MESH_EMU_COMPACT=1` to enable).
+@@ -1128,13 +1353,12 @@ fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw
      STAT_GLOBAL_BARRIERS.fetch_add(1, Ordering::Relaxed);
  }
  
@@ -4411,7 +5353,7 @@ index 8879b8a..d98779e 100644
  }
  
  #[test]
-@@ -1144,7 +1247,7 @@ fn immediate_scope_keeps_first_and_unknown_dependency_barriers() {
+@@ -1144,7 +1368,7 @@ fn immediate_scope_keeps_first_and_unknown_dependency_barriers() {
              for split in [false, true] {
                  for read_only in [false, true] {
                      assert_eq!(immediate_scope_allowed(enabled, first, split, read_only),
@@ -4420,7 +5362,7 @@ index 8879b8a..d98779e 100644
                  }
              }
          }
-@@ -1213,6 +1316,32 @@ fn root_delta_enabled_for(value: Option<&str>) -> bool {
+@@ -1213,6 +1437,32 @@ fn root_delta_enabled_for(value: Option<&str>) -> bool {
      value == Some("1")
  }
  
@@ -4453,7 +5395,7 @@ index 8879b8a..d98779e 100644
  pub(crate) fn batch_limit() -> usize {
      static LIMIT: OnceLock<usize> = OnceLock::new();
      *LIMIT.get_or_init(|| batch_limit_for(std::env::var("LARP_MESH_EMU_BATCH_LIMIT").ok().as_deref()))
-@@ -1383,22 +1512,22 @@ pub(crate) fn skip_draw() -> bool {
+@@ -1383,22 +1633,22 @@ pub(crate) fn skip_draw() -> bool {
      *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_SKIP_DRAW").is_some_and(|v| v == "1"))
  }
  
@@ -4483,7 +5425,7 @@ index 8879b8a..d98779e 100644
          debug_assert_eq!(output & bit, 0);
          output |= bit;
          if is_indirect { indirect |= bit; }
-@@ -1415,14 +1544,14 @@ fn mesh_batch_masks(items: impl Iterator<Item = (usize, bool, bool, bool)>, lega
+@@ -1415,14 +1665,14 @@ fn mesh_batch_masks(items: impl Iterator<Item = (usize, bool, bool, bool)>, lega
  fn mesh_batch_masks_match_previous_selection() {
      for legacy in [false, true] {
          for flags in 0..256u32 {
@@ -4500,7 +5442,7 @@ index 8879b8a..d98779e 100644
                  let is_ordered = fits && candidate;
                  let is_compact = is_ordered || legacy_all;
                  assert_ne!(out & bit, 0);
-@@ -1437,7 +1566,7 @@ fn mesh_batch_masks_match_previous_selection() {
+@@ -1437,7 +1687,7 @@ fn mesh_batch_masks_match_previous_selection() {
  
  // PREP_FAST updates the adaptive HWM, PREP_COMPACT does not. The
  // latter owns only its indirect command and compact-index destinations.
@@ -4509,7 +5451,7 @@ index 8879b8a..d98779e 100644
      indirect_source & !compact != 0
  }
  
-@@ -1447,7 +1576,7 @@ fn hwm_only_for_actual_fast_indirect_preparations() {
+@@ -1447,7 +1697,7 @@ fn hwm_only_for_actual_fast_indirect_preparations() {
      assert!(!batch_writes_hwm(0b10,0b10)); // all indirect draws compact
      assert!(batch_writes_hwm(0b10,0)); // ordinary indirect
      assert!(batch_writes_hwm(0b110,0b10)); // mixed
@@ -4518,7 +5460,7 @@ index 8879b8a..d98779e 100644
  }
  
  /// Flushes a batch of up to `RING` deferred emulated mesh draws in batched GPU phases:
-@@ -1494,9 +1623,9 @@ pub(crate) fn flush_batch(
+@@ -1494,9 +1744,9 @@ pub(crate) fn flush_batch(
      let writes_hwm = batch_writes_hwm(indirect_source, compact);
      let use_compact = compact != 0;
      let has_compact_prep = compact & indirect != 0;
@@ -4531,7 +5473,7 @@ index 8879b8a..d98779e 100644
      let arena_index = items[0].arena_index;
      let arena = bufs.arena(arena_index);
      let needs_any_prep = indirect != 0;
-@@ -1579,19 +1708,14 @@ pub(crate) fn flush_batch(
+@@ -1579,19 +1829,14 @@ pub(crate) fn flush_batch(
          }
  
          if writes_hwm {
@@ -4559,7 +5501,7 @@ index 8879b8a..d98779e 100644
          }
  
          if needs_any_prep && pre_cs_buf.len() < RING * 2 {
-@@ -1625,31 +1749,14 @@ pub(crate) fn flush_batch(
+@@ -1625,31 +1870,14 @@ pub(crate) fn flush_batch(
          // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
          batch_args_barrier(l, items);
  
@@ -4599,7 +5541,7 @@ index 8879b8a..d98779e 100644
  
          if pre_cs_buf.len() < RING * 2 {
              pre_cs_buf.push(
-@@ -2252,6 +2359,46 @@ void main() {
+@@ -2252,6 +2480,46 @@ void main() {
  }
  "#;
  
@@ -4646,7 +5588,7 @@ index 8879b8a..d98779e 100644
  /// Phase-1 setup shader for compacted batched mesh draws (handles both indirect
  /// and direct draws in a single PSO bind).
  const PREP_COMPACT_SOURCE: &str = r#"
-@@ -2313,8 +2460,15 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+@@ -2313,8 +2581,15 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
      uint tri = gtid.x;
      uint active = 0u;
      if (tri < total_prims) {
@@ -4664,7 +5606,7 @@ index 8879b8a..d98779e 100644
          int packed = asint(mesh_out.Load(g * group_bytes + p * 4u));
          active = (packed >= 0) ? 1u : 0u;
      }
-@@ -2384,8 +2538,15 @@ void main(uint3 gtid : SV_DispatchThreadID) {
+@@ -2384,8 +2659,15 @@ void main(uint3 gtid : SV_DispatchThreadID) {
          }
      }
      if (tri >= total_prims || tri >= limit / 3u) return;
@@ -4682,7 +5624,7 @@ index 8879b8a..d98779e 100644
      uint packed = mesh_out.Load(g * group_bytes + p * 4u);
      uint3 idx = uint3(packed, packed >> 10u, packed >> 20u) & 511u;
      uint3 result = uint3(0u, 0u, 0u);
-@@ -2555,7 +2716,7 @@ fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
+@@ -2555,7 +2837,7 @@ fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
      // The native replay/ring policy supports at least eight slots. A
      // smaller accepted override must not yield an empty candidate list.
      let preferred = preferred.clamp(8, RING);
@@ -4691,7 +5633,7 @@ index 8879b8a..d98779e 100644
  }
  
  #[cfg(test)]
-@@ -2813,6 +2974,12 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2813,6 +3095,12 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
  
      let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
      let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
@@ -4704,7 +5646,11 @@ index 8879b8a..d98779e 100644
      let (prep_compact, compact) = if compact_enabled() {
          let prep = create_prep_compact_pipeline(&h.device);
          let compact = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4);
-@@ -2858,6 +3025,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2855,9 +3143,11 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+         ring = slots.len(),
+         pool_mb,
+         adaptive_wide = adaptive_wide_enabled(),
++        ps_uav_batch = ps_uav_batch_enabled(),
          max_group_cap = MAX_GROUP_CAP,
          batch = batch_enabled(),
          batch_limit = batch_limit(),
@@ -4712,7 +5658,7 @@ index 8879b8a..d98779e 100644
          compact = compact_enabled(),
          root_delta = root_delta_enabled(),
          fast,
-@@ -2869,6 +3037,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2869,6 +3159,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
      let first_bind=crate::pipeline::host::FirstBindSet::new(
          windows::core::Interface::as_raw(&prep_pso) as usize,
          std::iter::once(windows::core::Interface::as_raw(&prep_fast_pso) as usize)
@@ -4720,7 +5666,7 @@ index 8879b8a..d98779e 100644
              .chain([prep_compact.as_ref(),compact.as_ref(),ordered_index.as_ref()].into_iter().flatten()
                  .map(|(_,p)|windows::core::Interface::as_raw(p) as usize)),
      );
-@@ -2889,6 +3058,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+@@ -2889,6 +3180,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
          prep_pso,
          prep_fast_root,
          prep_fast_pso,
@@ -4728,7 +5674,7 @@ index 8879b8a..d98779e 100644
          prep_compact,
          compact,
          ordered_index,
-@@ -3047,6 +3217,281 @@ fn create_prep_fast_pipeline(
+@@ -3047,6 +3339,281 @@ fn create_prep_fast_pipeline(
      Some((root, pso))
  }
  
@@ -5757,7 +6703,7 @@ index 38ed142..4a74d70 100644
          };
          Some(Limiter { headline, figure, tip: Some(tip.into()), urgent: self.is_memory() })
 diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
-index a7fb226..05e69d1 100644
+index a7fb226..fc0b4ab 100644
 --- a/crates/larp-gpu/src/pieces.rs
 +++ b/crates/larp-gpu/src/pieces.rs
 @@ -118,6 +118,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -5786,7 +6732,37 @@ index a7fb226..05e69d1 100644
      /// The chunks of its buffer it lies on, where the buffer is a reserved
      /// one: they keep their memory while this is held.
      span: Option<Arc<crate::sparse::Span>>,
-@@ -649,6 +654,7 @@ impl State {
+@@ -491,6 +496,7 @@ impl State {
+     /// What waited for submissions that have now finished is free again.
+     fn settle(&mut self) {
+         let finished = crate::host::submissions().1;
++        let mut spans = Vec::new();
+         while self.resting.front().is_some_and(|r| r.0 <= finished) {
+             let Some((_, rest)) = self.resting.pop_front() else { break };
+             add(SETTLED, 1);
+@@ -499,7 +505,12 @@ impl State {
+                     if let Some(space) = self.buffers.get_mut(&slot).and_then(|b| b.space.as_mut()) {
+                         space.release(first, n, crate::host::now_ms().max(1));
+                     }
+-                    drop(span);
++                    if let Some(arc) = span {
++                        match Arc::try_unwrap(arc) {
++                            Ok(s) => spans.push(s),
++                            Err(still_shared) => drop(still_shared),
++                        }
++                    }
+                 }
+                 Rest::Own(slot) => {
+                     if let Some(b) = self.buffers.remove(&slot) {
+@@ -520,6 +531,7 @@ impl State {
+                 }
+             }
+         }
++        crate::sparse::release_spans(spans);
+     }
+ 
+     /// The first run of `n` free slots.
+@@ -649,6 +661,7 @@ impl State {
      /// (`crate::descriptor::stage::left`).
      fn release(&mut self, address: u64) {
          let Some(p) = self.pieces.remove(&address) else { return };
@@ -5794,7 +6770,7 @@ index a7fb226..05e69d1 100644
          crate::descriptor::stage::left(address, address + p.len.max(1));
          for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
              if let Some(there) = self.by_system.get_mut(&part) {
-@@ -968,6 +974,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+@@ -968,6 +981,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
          let address = slot_address(slot) + offset;
          s.next_id += 1;
          let id = s.next_id;
@@ -5803,7 +6779,7 @@ index a7fb226..05e69d1 100644
          s.pieces.insert(
              address,
              Piece {
-@@ -982,6 +990,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
+@@ -982,6 +997,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16)
                  bind,
                  kind,
                  written: false,
@@ -5811,7 +6787,7 @@ index a7fb226..05e69d1 100644
                  span: span.map(Arc::new),
                  #[cfg(feature = "diagnostics")]
                  bound: false,
-@@ -1870,6 +1879,8 @@ mod tests {
+@@ -1870,6 +1886,8 @@ mod tests {
      }
  
      pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
@@ -5820,7 +6796,7 @@ index a7fb226..05e69d1 100644
          s.pieces.insert(
              address,
              Piece {
-@@ -1877,13 +1888,14 @@ mod tests {
+@@ -1877,13 +1895,14 @@ mod tests {
                  ready: true,
                  slot: 0,
                  offset: address,
@@ -5836,7 +6812,7 @@ index a7fb226..05e69d1 100644
                  span: None,
                  #[cfg(feature = "diagnostics")]
                  bound: false,
-@@ -2044,6 +2056,9 @@ pub fn system(address: u64) -> Option<u64> {
+@@ -2044,6 +2063,9 @@ pub fn system(address: u64) -> Option<u64> {
      if !holds(address, 1) {
          return None;
      }
@@ -5846,7 +6822,7 @@ index a7fb226..05e69d1 100644
      let g = state();
      let (a, p) = g.as_ref()?.at(address)?;
      Some(p.system as u64 + (address - a))
-@@ -2074,6 +2089,24 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
+@@ -2074,6 +2096,24 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
  /// where a program was declared to write the piece: its bytes on the card
  /// are not the system copy's), else `at`.
  pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
@@ -5871,7 +6847,7 @@ index a7fb226..05e69d1 100644
      readable_piece(at, len, reader).0
  }
  
-@@ -2132,6 +2165,19 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
+@@ -2132,6 +2172,19 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
      if !holds(at, len) {
          return Some(at);
      }
@@ -5891,7 +6867,7 @@ index a7fb226..05e69d1 100644
      let g = state();
      let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
          add(READ_NO_PIECE, 1);
-@@ -2157,6 +2203,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
+@@ -2157,6 +2210,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
      };
      let Some(p) = s.pieces.get_mut(&a) else { return };
      p.written = true;
@@ -6432,7 +7408,7 @@ index 0000000..b831162
 +    }
 +}
 diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
-index 0d36fab..4ca4767 100644
+index 0d36fab..2279b44 100644
 --- a/crates/larp-gpu/src/pipeline/host.rs
 +++ b/crates/larp-gpu/src/pipeline/host.rs
 @@ -1107,9 +1107,14 @@ pub(crate) fn promoted_slots(
@@ -6446,20 +7422,36 @@ index 0d36fab..4ca4767 100644
 +            && self.promoted_table_uavs.is_empty() && self.promoted_uav_bundle.is_none()
 +    }
 +
-+    fn mesh_batch_safe(&self) -> bool {
-+        self.mesh_read_only()
++    fn mesh_batch_common_safe(&self) -> bool {
++        self.root_uavs.is_empty()
              && !self.plan.memory && !self.plan.structures
              && !self.heap_structures && !self.walks_listed
              // Legacy batched replay captures ordinary root values and table
-@@ -1120,7 +1125,6 @@ impl Stage {
-             && self.promoted_srvs.is_empty()
-             && self.promoted_table_srvs.is_empty() && self.promoted_bundle.is_none()
-             && self.promoted_samplers.is_empty()
--            && self.promoted_table_uavs.is_empty() && self.promoted_uav_bundle.is_none()
+@@ -1123,6 +1128,23 @@ impl Stage {
+             && self.promoted_table_uavs.is_empty() && self.promoted_uav_bundle.is_none()
      }
  
++    fn mesh_batch_safe(&self) -> bool {
++        self.mesh_read_only() && self.mesh_batch_common_safe()
++    }
++
++    /// Graphics-stage (Pixel Shader) batch eligibility: Phase 3 replays all draws
++    /// in exact title order and title barriers flush open batches, so descriptor-table
++    /// UAV writes (`stores_images` / `stores && !stores_by_address`) on PS-only stages
++    /// are safe to batch while `cs_stage` (Mesh CS) remains strictly read-only.
++    fn mesh_gfx_batch_safe(&self) -> bool {
++        let t = self.translated();
++        if crate::mesh_emu::ps_uav_batch_enabled() {
++            !t.stores_by_address && self.mesh_batch_common_safe()
++        } else {
++            self.mesh_batch_safe()
++        }
++    }
++
      pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
-@@ -1240,6 +1244,7 @@ pub(crate) struct FusedMeshPipeline {
+         self.plan.promoted_slots.get()?.as_deref()
+     }
+@@ -1240,6 +1262,7 @@ pub(crate) struct FusedMeshPipeline {
  pub(crate) struct EmulatedMeshPipeline {
      pub(crate) emu_id: u32,
      pub(crate) pruned_outputs: bool,
@@ -6467,15 +7459,26 @@ index 0d36fab..4ca4767 100644
      pub(crate) batch_safe: bool,
      pub(crate) fast_indirect_safe: bool,
      pub(crate) info: larp_shader::emit::MeshEmu,
-@@ -3152,6 +3157,7 @@ impl HostPipeline {
+@@ -3152,13 +3175,16 @@ impl HostPipeline {
                  }
                  built
              })();
+-            let batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_batch_safe);
 +            let read_only = cs_stage.mesh_read_only() && gfx_bound.iter().all(Stage::mesh_read_only);
-             let batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_batch_safe);
++            let batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_gfx_batch_safe);
              if retained_mesh_cbvs {
                  tracing::info!(?shaders, batch_safe, cs_cbvs=cs_stage.promoted_cbvs.len(),
-@@ -3183,6 +3189,7 @@ impl HostPipeline {
+                     gfx_cbvs=gfx_bound.iter().map(|s|s.promoted_cbvs.len()).sum::<usize>(),
+                     "experimental mesh promoted root CBVs accepted");
+             }
+-            let fast_indirect_safe = batch_safe && fast.as_ref().is_some_and(|f| f.gfx_stages.iter().all(Stage::mesh_batch_safe));
++            let fast_indirect_safe = cs_stage.mesh_batch_safe()
++                && gfx_bound.iter().all(Stage::mesh_batch_safe)
++                && fast.as_ref().is_some_and(|f| f.gfx_stages.iter().all(Stage::mesh_batch_safe));
+             return Some(HostPipeline {
+                 compute: false,
+                 mesh: true,
+@@ -3183,6 +3209,7 @@ impl HostPipeline {
                  mesh_emu: Some(EmulatedMeshPipeline {
                      emu_id: crate::mesh_emu::alloc_emu_id(),
                      pruned_outputs,
@@ -6484,7 +7487,7 @@ index 0d36fab..4ca4767 100644
                      fast_indirect_safe,
                      info: emu_meta,
 diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
-index 95870a9..9bd657a 100644
+index 95870a9..3b8c26c 100644
 --- a/crates/larp-gpu/src/pipeline/manifest.rs
 +++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -109,6 +109,10 @@ const RUNTIME_ONLY: &[&str] = &[
@@ -6508,6 +7511,14 @@ index 95870a9..9bd657a 100644
      "LARP_KEPT_HOLES_CREDIT",
      "LARP_QUAD_PREWARM",
      "LARP_QUAD_VARIANT_WAIT",
+@@ -350,6 +357,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_DESC_STATS",
+     "LARP_CARD_MESH_PIPELINES",
+     "LARP_MESH_SCOPED_BARRIERS",
++    "LARP_MESH_HOIST_UAV_BARRIERS",
+     "LARP_LEGACY_BARRIER_BATCH",
+     "LARP_LEGACY_UAV_SCOPED",
+     "LARP_LEGACY_PROVED_COPY_ORDER",
 diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
 index 3a6b71e..f932cd1 100644
 --- a/crates/larp-gpu/src/regions.rs
@@ -6992,6 +8003,58 @@ index b2c3a80..cf807ac 100644
                      });
                  }
                  Some(out)
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 773820b..1bae550 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -168,6 +168,7 @@ pub(crate) struct Span {
+     sparse: Arc<Sparse>,
+     first: u32,
+     last: u32,
++    released: bool,
+ }
+ 
+ /// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
+@@ -443,7 +444,7 @@ impl Sparse {
+         if !r.to_map.is_empty() {
+             URGENT.store(true, Ordering::Release);
+         }
+-        Some(Span { sparse: self.clone(), first, last })
++        Some(Span { sparse: self.clone(), first, last, released: false })
+     }
+ }
+ 
+@@ -484,9 +485,29 @@ impl Span {
+     }
+ }
+ 
++/// Releases a batch of spans under a single `SPARSE` registry lock instead of
++/// locking once per dropped `Span`.
++pub(crate) fn release_spans(mut spans: Vec<Span>) {
++    if spans.is_empty() {
++        return;
++    }
++    {
++        let mut r = registry();
++        for span in &mut spans {
++            if !span.released {
++                release(&mut r, span.sparse.id, span.first, span.last);
++                span.released = true;
++            }
++        }
++    }
++    drop(spans);
++}
++
+ impl Drop for Span {
+     fn drop(&mut self) {
+-        release(&mut registry(), self.sparse.id, self.first, self.last);
++        if !self.released {
++            release(&mut registry(), self.sparse.id, self.first, self.last);
++        }
+     }
+ }
+ 
 diff --git a/crates/larp-hle/src/joinwake.rs b/crates/larp-hle/src/joinwake.rs
 new file mode 100644
 index 0000000..351c5ff
