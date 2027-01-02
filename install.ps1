@@ -1,13 +1,13 @@
 $ErrorActionPreference = "Stop"
 
-# One-line Windows installer for Vodka Legacy v0.9.2-a Vega64/GCN5 Edition (r3)
+# One-line Windows installer for Vodka Legacy v0.9.2-a Vega64/GCN5 Edition (r4)
 # Usage (PowerShell inside your Vodka folder):
 #   irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/install.ps1 | iex
 
 $Target = (Get-Location).Path
-$Url = "https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-portable-2026-12-29.zip"
+$Url = "https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r4/vodka-092a-vega64-r4-portable-2027-01-02.zip"
 $Ts = Get-Date -Format "yyyyMMdd_HHmmss"
-$Tmp = Join-Path $env:TEMP "vodka-vega64-r3-$Ts"
+$Tmp = Join-Path $env:TEMP "vodka-vega64-r4-$Ts"
 $Zip = Join-Path $Tmp "release.zip"
 $Out = Join-Path $Tmp "out"
 
@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Force -Path $Tmp, $Out | Out-Null
 
 try {
     Write-Host "[1/3] Backing up existing vodka.exe (data\ and mods\ are untouched)..."
-    $Bkp = Join-Path $Target "backups\pre-vega64-r3-$Ts"
+    $Bkp = Join-Path $Target "backups\pre-vega64-r4-$Ts"
     New-Item -ItemType Directory -Force -Path $Bkp | Out-Null
     if (Test-Path (Join-Path $Target "vodka.exe")) {
         Copy-Item (Join-Path $Target "vodka.exe") $Bkp -Force

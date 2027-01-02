@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-line installer for Vodka Legacy v0.9.2-a Vega64/GCN5 Edition (r3)
+# One-line installer for Vodka Legacy v0.9.2-a Vega64/GCN5 Edition (r4)
 # Usage:
 #   cd /path/to/Vodka-Legacy && curl -fsSL https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/install.sh | bash
 
 TARGET="${1:-$PWD}"
-URL="https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-portable-2026-12-29.zip"
+URL="https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r4/vodka-092a-vega64-r4-portable-2027-01-02.zip"
 TS="$(date +%Y%m%d_%H%M%S)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -15,7 +15,7 @@ mkdir -p "$TARGET"
 cd "$TARGET"
 
 echo "[1/4] Backup existing files (saves in data/ and mods/ are untouched)..."
-BKP="$TARGET/backups/pre-vega64-r3-$TS"
+BKP="$TARGET/backups/pre-vega64-r4-$TS"
 mkdir -p "$BKP"
 [ -f "$TARGET/vodka.exe" ] && cp -a "$TARGET/vodka.exe" "$BKP/"
 [ -f "$TARGET/profiles/gcn5-wave64-8g.env" ] && cp -a "$TARGET/profiles/gcn5-wave64-8g.env" "$BKP/"

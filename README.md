@@ -1,7 +1,7 @@
-# Vodka Legacy v0.9.2-a — AMD GCN5 / RX Vega 64 Edition (`r3`)
+# Vodka Legacy v0.9.2-a — AMD GCN5 / RX Vega 64 Edition (`r4`)
 
 > [!NOTE]
-> **Актуальный релиз: [`v0.9.2-a-vega64-r3`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r3).** Включает устранение глобальных WFI-барьеров (`LARP_MESH_PS_UAV_BATCH=1`, `imm_global=0`), `Stage 3 Execution Scheduler` (`carriers` в ~2× меньше), прямой AVX2 `compare_known` (`prep` в ~2× быстрее), `LARP_MOD_HOOK_QUIET_MS=2500` и мягкий `hwm` decay. Проверено на 43-минутной живой сессии (медиана `20.00 FPS` @ `5 498` draws, `evicted_held=0`, чистый выход, без визуальных артефактов). Перед обновлением рекомендуется делать бэкап `data/` (сейвов).
+> **Актуальный релиз: [`v0.9.2-a-vega64-r4`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r4).** Включает устранение глобальных WFI-барьеров (`LARP_MESH_PS_UAV_BATCH=1`, `imm_global=0`), `Stage 3 Execution Scheduler` (`carriers` в ~2× меньше), прямой AVX2 `compare_known` (`prep` в ~2× быстрее), `LARP_MOD_HOOK_QUIET_MS=2500` и мягкий `hwm` decay. Проверено на 43-минутной живой сессии (медиана `20.00 FPS` @ `5 498` draws, `evicted_held=0`, чистый выход, без визуальных артефактов). Перед обновлением рекомендуется делать бэкап `data/` (сейвов).
 
 Оптимизированный пакет патчей, шейдерных подмен (`Wave64` / `no_rt` + совместимость с `Wave32`) и инструментов профилирования поверх **Vodka Legacy `v0.9.2-a`** (база `fd6a184`) для **AMD Radeon RX Vega 56 / 64 (GCN5 / Vega 10)** и совместимых старых 8 ГБ GPU без аппаратных Mesh Shaders и RT (`RX 5700 XT`, `GTX 1080 Ti / 16xx`).
 
@@ -25,12 +25,12 @@ irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/insta
 
 ---
 
-## Что и для чего качать ([Releases `v0.9.2-a-vega64-r3`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r3))
+## Что и для чего качать ([Releases `v0.9.2-a-vega64-r4`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/tag/v0.9.2-a-vega64-r4))
 
 | Файл | Для кого и зачем нужен | Для каких видеокарт |
 |---|---|---|
-| **[`vodka-092a-vega64-r3-portable-2026-12-29.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-portable-2026-12-29.zip)** (`~16 МБ`) | **Основной архив для игроков (готовая сборка).** Внутри портативный `vodka.exe` (работает на любом `x86-64` CPU AMD/Intel, без привязки к `znver3`), профиль `profiles/gcn5-wave64-8g.env`, патч и заметки релиза. Распаковать в папку Vodka. | **AMD RX Vega 56 / 64**, **RX 570 / 580 / 590 8 ГБ**, **RX 5700 XT**, **GTX 1060 / 1080 Ti / 16xx** и другие 8+ ГБ GPU без аппаратных RT / Mesh Shaders (совместим с Wave64 и Wave32). |
-| **[`vodka-092a-vega64-r3-source-2026-12-29.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r3/vodka-092a-vega64-r3-source-2026-12-29.zip)** (`~33 МБ`) | **Полные исходники для самостоятельной сборки.** Дерево `Vodka Legacy v0.9.2-a` со всеми патчами `r1–r3` — если хотите собрать `vodka.exe` с флагами под свой процессор (например, `-C target-cpu=znver3`). | Любые, поддерживаемые Vodka Legacy. |
+| **[`vodka-092a-vega64-r4-portable-2027-01-02.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r4/vodka-092a-vega64-r4-portable-2027-01-02.zip)** (`~16 МБ`) | **Основной архив для игроков (готовая сборка).** Внутри портативный `vodka.exe` (работает на любом `x86-64` CPU AMD/Intel, без привязки к `znver3`), профиль `profiles/gcn5-wave64-8g.env`, патч и заметки релиза. Распаковать в папку Vodka. | **AMD RX Vega 56 / 64**, **RX 570 / 580 / 590 8 ГБ**, **RX 5700 XT**, **GTX 1060 / 1080 Ti / 16xx** и другие 8+ ГБ GPU без аппаратных RT / Mesh Shaders (совместим с Wave64 и Wave32). |
+| **[`vodka-092a-vega64-r4-source-2027-01-02.zip`](https://github.com/vinsent0loy/vodka-legacy-vega64/releases/download/v0.9.2-a-vega64-r4/vodka-092a-vega64-r4-source-2027-01-02.zip)** (`~33 МБ`) | **Полные исходники для самостоятельной сборки.** Дерево `Vodka Legacy v0.9.2-a` со всеми патчами `r1–r3` — если хотите собрать `vodka.exe` с флагами под свой процессор (например, `-C target-cpu=znver3`). | Любые, поддерживаемые Vodka Legacy. |
 | **[`vodka-092a-vega64.patch`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/vodka-092a-vega64.patch)** | **Чистый бинарный git-патч** поверх официального `Vodka Legacy v0.9.2-a` (`fd6a184`) — для мейнтейнеров и переноса правок в свой форк. | — |
 | **[`profiles/gcn5-wave64-8g.env`](https://github.com/vinsent0loy/vodka-legacy-vega64/blob/main/profiles/gcn5-wave64-8g.env)** | **Готовый профиль окружения для Linux** (оптимальные флаги `LARP_*`, `LARP_MESH_ARENA_MB=160`, `LARP_CARRIERS=1`, `LARP_MOD_HOOK_QUIET_MS=2500`, `LARP_BY_HAND=0`). | AMD GCN5 / Polaris / 8 ГБ VRAM на Linux (Mesa RADV + vkd3d-proton). |
 
@@ -85,7 +85,7 @@ irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/insta
 
 ### Вариант 2: Windows (нативный DX12)
 
-1. Распакуй `vodka.exe` из `vodka-092a-vega64-r3-portable-2026-12-29.zip` в папку `D:\Vodka-Legacy\`. При желании скопируй туда же `shader-replace/` из этого репозитория.
+1. Распакуй `vodka.exe` из `vodka-092a-vega64-r4-portable-2027-01-02.zip` в папку `D:\Vodka-Legacy\`. При желании скопируй туда же `shader-replace/` из этого репозитория.
 2. **Если пользуешься лаунчером (например, AmericasLauncher):** просто замени `vodka.exe` на бинарник из релиза `r3` и укажи в лаунчере путь к `game_scarlett_master.exe`.
 3. **Если запускаешь напрямую из PowerShell / `.bat`** (в папке `D:\Vodka-Legacy\`):
    - Один раз прогрей шейдеры и пайплайны:
@@ -134,8 +134,8 @@ irm https://raw.githubusercontent.com/vinsent0loy/vodka-legacy-vega64/main/insta
 | Этап | FPS | Draws | CPU `prep` | `imm_global` / `carriers` |
 |---|---:|---:|---:|---:|
 | База (`r1`, до Волн 1–4) | `15.9–16.4` avg | `~5 500` | `8.5–9.8 ms` | `238–300` / `~180` |
-| `v0.9.2-a-vega64-r2` (Волны 1–4) | `20.29` avg | `~5 500` | `6.58 ms` | `238–300` / `~175` |
-| **`v0.9.2-a-vega64-r3` (43-мин сессия, `<=40 FPS`)** | **`20.00` med** (`27.6–28.5` улица / `22.1` средняя / `19.2` тяжёлый город `7.1k`) | `5 498` med | **`5.9 ms`** | **`0`** / **`~95` (`1.75×`)** |
+| `v0.9.2-a-vega64-r4` (Волны 1–4) | `20.29` avg | `~5 500` | `6.58 ms` | `238–300` / `~175` |
+| **`v0.9.2-a-vega64-r4` (43-мин сессия, `<=40 FPS`)** | **`20.00` med** (`27.6–28.5` улица / `22.1` средняя / `19.2` тяжёлый город `7.1k`) | `5 498` med | **`5.9 ms`** | **`0`** / **`~95` (`1.75×`)** |
 
 ---
 

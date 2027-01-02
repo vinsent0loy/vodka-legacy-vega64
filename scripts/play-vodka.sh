@@ -5,7 +5,7 @@ VODKA_DIR="/mnt/data/Vodka-Legacy"
 XMEM_DIR="/mnt/data/AmericasLauncher/LauncherData/runners/sources/xmem"
 GAME_DIR_WIN='Z:\mnt\data\GTA\Grand Theft Auto VI'
 GAME_EXE_WIN='Z:\mnt\data\GTA\Grand Theft Auto VI\game_scarlett_master.exe'
-VODKA_EXE_WIN='Z:\mnt\data\Vodka-Legacy\vodka.exe'
+VODKA_EXE_WIN="${VODKA_EXE_WIN:-Z:\mnt\data\Vodka-Legacy\vodka.exe}"
 
 # Isolated RADV 26.3.3 (HEADROOM=640 + PRIO=2) by default; USE_EXP_MESA=0 -> system Mesa, USE_EXP_MESA=dev -> 27.0-devel
 USE_EXP_MESA="${USE_EXP_MESA:-1}"
@@ -40,7 +40,7 @@ else
     export VKD3D_CONFIG="descriptor_heap,no_gpu_upload_heap"
     export VKD3D_DISABLE_EXTENSIONS="VK_KHR_ray_tracing_pipeline,VK_KHR_ray_query,VK_KHR_acceleration_structure"
 fi
-export VKD3D_LOW_VRAM_SPILL_MB="${VKD3D_LOW_VRAM_SPILL_MB:-6400}"
+export VKD3D_LOW_VRAM_SPILL_MB="${VKD3D_LOW_VRAM_SPILL_MB:-6800}"
 
 # Default to direct native Wayland (bulletproof Alt+Tab/minimize on KDE Plasma 6)
 # Set USE_GAMESCOPE=1 if you want gamescope FSR upscaling
@@ -77,10 +77,12 @@ if [ "${1:-}" = "--bench" ]; then
     fi
     mkdir -p "$VODKA_DIR/logs/bench"
     BENCH_TS="$(date +%Y%m%d_%H%M%S)"
-    BENCH_FILE="bench_${BENCH_LABEL}_${BENCH_TS}.csv"
+    BENCH_BASE="bench_${BENCH_LABEL}_${BENCH_TS}"
+    BENCH_FILE="${BENCH_BASE}.csv"
+    BENCH_LOG_OUT="$VODKA_DIR/logs/bench/${BENCH_BASE}.log"
     export LARP_BENCH_CSV="Z:\\mnt\\data\\Vodka-Legacy\\logs\\bench\\${BENCH_FILE}"
     export LARP_BENCH_CPU=1
-    echo "[BENCH] Запись метрик в: $VODKA_DIR/logs/bench/$BENCH_FILE"
+    echo "[BENCH] Запись метрик в: $VODKA_DIR/logs/bench/$BENCH_FILE (+ .log)"
 fi
 
 # AMD RX Vega 64 (GCN5 / Wave64 / 8 GiB) isolated profile
@@ -221,9 +223,9 @@ for attempt in $(seq 1 "$MAX_START_ATTEMPTS"); do
 
     if [ "$USE_GAMESCOPE" = "1" ] && command -v gamescope >/dev/null 2>&1; then
         gamescope -w 1280 -h 720 -W 2560 -H 1440 -F fsr --fsr-sharpness 1 -b -- \
-            "${RUN_PREFIX[@]}" "$WINE" "$VODKA_EXE_WIN" run --execute --console series-s --card-budget "${CARD_BUDGET_MB:-6200}" --stream-budget 240 "$GAME_EXE_WIN" "$@" 2>&1 | tee "$LOG_FILE" || true
+            "${RUN_PREFIX[@]}" "$WINE" "$VODKA_EXE_WIN" run --execute --console series-s --card-budget "${CARD_BUDGET_MB:-6650}" --stream-budget "${STREAM_BUDGET_MB:-360}" "$GAME_EXE_WIN" "$@" 2>&1 | tee "$LOG_FILE" || true
     else
-        "${RUN_PREFIX[@]}" "$WINE" "$VODKA_EXE_WIN" run --execute --console series-s --card-budget "${CARD_BUDGET_MB:-6200}" --stream-budget 240 "$GAME_EXE_WIN" "$@" 2>&1 | tee "$LOG_FILE" || true
+        "${RUN_PREFIX[@]}" "$WINE" "$VODKA_EXE_WIN" run --execute --console series-s --card-budget "${CARD_BUDGET_MB:-6650}" --stream-budget "${STREAM_BUDGET_MB:-360}" "$GAME_EXE_WIN" "$@" 2>&1 | tee "$LOG_FILE" || true
     fi
 
     kill "$WATCHDOG_PID" 2>/dev/null || true
@@ -238,3 +240,11 @@ for attempt in $(seq 1 "$MAX_START_ATTEMPTS"); do
     fi
     break
 done
+
+if [ -n "${BENCH_LOG_OUT:-}" ] && [ -f "$LOG_FILE" ]; then
+    cp "$LOG_FILE" "$BENCH_LOG_OUT"
+    echo "[BENCH] Лог сохранён: $BENCH_LOG_OUT"
+    if [ -x "$VODKA_DIR/bench-compare.py" ] && [ -f "$VODKA_DIR/logs/bench/$BENCH_FILE" ]; then
+        "$VODKA_DIR/bench-compare.py" "$VODKA_DIR/logs/bench/$BENCH_FILE" || true
+    fi
+fi
